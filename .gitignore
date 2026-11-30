@@ -5,3 +5,4 @@ dist/
 *.rawa
 *.rawa.partial
 *.dng
+!tests/fixtures/*.rawa

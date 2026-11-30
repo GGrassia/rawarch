@@ -1,0 +1,14 @@
+{
+ "format1_lossless.rawa": {
+  "mode": "lossless",
+  "sha256_pixels_payload": "6e660e4b2ee64ea26f13507c34efd50494c5cffb75d6c8af999ae47a6161ddb7",
+  "sha256_pixels_original": "6e660e4b2ee64ea26f13507c34efd50494c5cffb75d6c8af999ae47a6161ddb7",
+  "made_by": "1.0.2"
+ },
+ "format1_q050.rawa": {
+  "mode": "q050",
+  "sha256_pixels_payload": "29d3dc7896cf4de5b21e9bd0c1fb25d6011033d766248e935c9116cff9616dfb",
+  "sha256_pixels_original": "6e660e4b2ee64ea26f13507c34efd50494c5cffb75d6c8af999ae47a6161ddb7",
+  "made_by": "1.0.2"
+ }
+}
