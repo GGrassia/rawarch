@@ -1,0 +1,4 @@
+rawpy>=0.18
+numpy>=1.21
+tifffile>=2022.1
+pidng>=4.0
