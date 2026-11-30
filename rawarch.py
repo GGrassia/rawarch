@@ -2,24 +2,41 @@
 """
 rawarch - archiviazione compatta di file RAW (CR3, ARW, ...) con ripristino in DNG.
 
-  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050]
+  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050] [--codec licmt|openzl]
   rawarch.py restore ARCHIVI_O_CARTELLE... -o CARTELLA_DNG
   rawarch.py verify  ARCHIVI_O_CARTELLE...
   rawarch.py info    ARCHIVIO
 
 Vedi README.md per uso, limiti e avvertenze.
 """
-import argparse, base64, datetime, hashlib, io, json, logging, os, shutil, struct, subprocess, sys, tempfile, zipfile
+import argparse, base64, datetime, hashlib, io, json, logging, os, re, shutil, struct, subprocess, sys, tempfile, threading, zipfile
 
 import numpy as np
 
 FORMAT = "rawarch"
-FORMAT_VERSION = 1
-__version__ = "1.0.2"
+FORMAT_VERSION = 2            # massima versione letta; si scrive 1 con licmt (invariato), 2 con openzl
+__version__ = "1.1.0"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
+CODECS = ("licmt", "openzl")
+OPENZL_LEVEL = 22             # livello massimo di OpenZL (stesso intervallo di zstd)
+OPENZL_PROFILE = "le-u16"
+ZL_MAGIC_BASE = 0xD7B1A5C0    # i frame OpenZL iniziano con base + versione del formato (little-endian)
+THUMB_EDGE = 1024             # lato lungo delle miniature JPEG affiancate agli archivi
 RAW_EXT = {".cr3", ".cr2", ".arw", ".nef", ".raf", ".orf", ".rw2", ".pef", ".dng", ".srw"}
 logging.getLogger("tifffile").disabled = True
+
+
+class ToolError(RuntimeError):
+    """Eseguibile esterno (licmt, zli) mancante o non compatibile."""
+
+
+class Cancelled(Exception):
+    """Lavoro interrotto su richiesta (comando 'cancel' sullo stdin in modalita' --progress json)."""
+
+
+_CANCEL = threading.Event()
+_CHILD = None                 # processo esterno in corso, per poterlo interrompere
 
 
 # ---------------------------------------------------------------- utilita'
@@ -39,42 +56,103 @@ def sha256_array(a):
     return h.hexdigest()
 
 
-def find_licmt():
+def dist_dir():
+    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+
+
+def find_tool(name, env, project):
+    """Cerca un eseguibile: variabile d'ambiente, accanto allo script, progetto affiancato, ../dist/<sistema>, PATH."""
     here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.environ.get("RAWARCH_LICMT")]
-    for base in (os.path.join(here, "licmt"), os.path.join(here, "..", "licmt", "licmt")):   # accanto / progetto affiancato
+    cands = [os.environ.get(env)]
+    for base in (os.path.join(here, name), os.path.join(here, "..", project, name),
+                 os.path.join(here, "..", "dist", dist_dir(), name)):
         cands += [base + ".exe", base] if os.name == "nt" else [base, base + ".exe"]
-    cands.append(shutil.which("licmt"))                       # su Windows which() trova anche licmt.exe
+    cands.append(shutil.which(name))                          # su Windows which() trova anche name.exe
     for c in cands:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return os.path.abspath(c)
-    sys.exit("ERRORE: eseguibile 'licmt' non trovato. Compila il progetto licmt ('make' in ../licmt), "
-             "mettilo nel PATH oppure indica il percorso con la variabile RAWARCH_LICMT.")
+    return None
 
 
-_LICMT_INFO = None
+def find_licmt():
+    exe = find_tool("licmt", "RAWARCH_LICMT", "licmt")
+    if not exe:
+        raise ToolError("eseguibile 'licmt' non trovato. Compila il progetto licmt ('make' o build-windows.bat in ../licmt), "
+                        "mettilo nel PATH oppure indica il percorso con la variabile RAWARCH_LICMT.")
+    return exe
+
+
+def find_zli():
+    exe = find_tool("zli", "RAWARCH_ZLI", "openzl")
+    if not exe:
+        raise ToolError("eseguibile 'zli' (CLI di OpenZL) non trovato. Su Windows scarica openzl-cli-windows-x64.exe dalla "
+                        "release di OpenZL e rinominalo zli.exe; su Linux/macOS compila 'make zli' nel progetto openzl. "
+                        "Mettilo nel PATH, in ../dist/<sistema>/ oppure indica il percorso con la variabile RAWARCH_ZLI.")
+    return exe
+
+
+def _run(cmd):
+    """Esegue un processo esterno interrompibile (vedi _CANCEL); senza finestre di console su Windows."""
+    global _CHILD
+    if _CANCEL.is_set():
+        raise Cancelled()
+    kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         encoding="utf-8", errors="replace", **kw)
+    _CHILD = p
+    try:
+        out, err = p.communicate()
+    finally:
+        _CHILD = None
+    if _CANCEL.is_set():
+        raise Cancelled()
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+_TOOLS = {}
 
 
 def licmt_info():
     """Versione di licmt e del bitstream; rifiuta versioni di bitstream non supportate."""
-    global _LICMT_INFO
-    if _LICMT_INFO is None:
+    if "licmt" not in _TOOLS:
         exe = find_licmt()
-        r = subprocess.run([exe, "--version"], capture_output=True, text=True)
-        import re
+        r = _run([exe, "--version"])
         m = re.match(r"licmt (\S+) \(bitstream LICT (\d+)\)", r.stdout.strip())
         if r.returncode != 0 or not m:
-            sys.exit(f"ERRORE: {exe} non risponde a --version: serve licmt >= 1.0.0")
+            raise ToolError(f"{exe} non risponde a --version: serve licmt >= 1.0.0")
         if int(m.group(2)) not in LICT_SUPPORTED:
-            sys.exit(f"ERRORE: licmt usa il bitstream LICT {m.group(2)}, rawarch {__version__} supporta {sorted(LICT_SUPPORTED)}")
-        _LICMT_INFO = {"path": exe, "version": m.group(1), "bitstream": int(m.group(2))}
-    return _LICMT_INFO
+            raise ToolError(f"licmt usa il bitstream LICT {m.group(2)}, rawarch {__version__} supporta {sorted(LICT_SUPPORTED)}")
+        _TOOLS["licmt"] = {"path": exe, "version": m.group(1), "bitstream": int(m.group(2))}
+    return _TOOLS["licmt"]
+
+
+def zli_info():
+    """Versione della CLI di OpenZL (zli). La CLI non garantisce stabilita': ogni archivio registra la versione usata."""
+    if "zli" not in _TOOLS:
+        exe = find_zli()
+        r = _run([exe, "--version"])
+        m = re.search(r"OpenZL\.? Version (\S+)", r.stdout + r.stderr)
+        if r.returncode != 0 or not m:
+            raise ToolError(f"{exe} non risponde a --version come la CLI di OpenZL (zli)")
+        _TOOLS["zli"] = {"path": exe, "version": m.group(1)}
+    return _TOOLS["zli"]
+
+
+def codec_info(codec):
+    return licmt_info() if codec == "licmt" else zli_info()
 
 
 def run_licmt(args):
-    r = subprocess.run([licmt_info()["path"]] + args, capture_output=True, text=True)
+    r = _run([licmt_info()["path"]] + args)
     if r.returncode != 0:
         raise RuntimeError("licmt fallito: " + r.stderr.strip())
+    return r.stderr.strip()
+
+
+def run_zli(args):
+    r = _run([zli_info()["path"]] + args)
+    if r.returncode != 0:
+        raise RuntimeError("zli fallito: " + (r.stderr.strip() or r.stdout.strip())[-2000:])
     return r.stderr.strip()
 
 
@@ -104,6 +182,127 @@ def read_pgm(path):
     w, h, maxval = int(parts[1]), int(parts[2]), int(parts[3])
     dt = ">u2" if maxval > 255 else "u1"
     return np.frombuffer(data[pos:], dtype=dt, count=w * h).reshape(h, w).astype(np.uint16)
+
+
+# ------------------------------------------------------- codec del payload
+def zl_forward(a):
+    """Trasformazione prima di OpenZL: i quattro piani CFA uno sotto l'altro, differenza con la riga precedente,
+    zigzag. Tutto modulo 2^16, quindi esattamente invertibile per qualunque valore."""
+    p = np.concatenate([a[i::2, j::2] for i in (0, 1) for j in (0, 1)], axis=0)
+    d = np.diff(p, axis=0, prepend=np.zeros((1, p.shape[1]), np.uint16)).view(np.int16)
+    return ((d << 1) ^ (d >> 15)).view(np.uint16)
+
+
+def zl_inverse(z, shape):
+    H, W = shape
+    d = (z >> 1) ^ -(z & 1)                                  # zigzag inverso, in uint16
+    p = np.cumsum(d, axis=0, dtype=np.uint16)                # somma cumulativa modulo 2^16
+    out = np.empty((H, W), np.uint16)
+    for k, (i, j) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+        out[i::2, j::2] = p[k * (H // 2):(k + 1) * (H // 2)]
+    return out
+
+
+def encode_payload(payload, codec, jobs, td):
+    """Comprime il payload (uint16, dimensioni pari). Ritorna (file compresso, voce 'payload' del manifesto)."""
+    if codec == "licmt":
+        maxval = max(int(payload.max()), 255)
+        pgm, lict = os.path.join(td, "a.pgm"), os.path.join(td, "a.lict")
+        write_pgm(pgm, payload, maxval)
+        run_licmt(["c", "-b", "-j", str(jobs), pgm, lict])
+        return lict, {"file": "raw.lict", "codec": "licmt", "codec_version": licmt_info()["version"],
+                      "lict_bitstream": licmt_info()["bitstream"], "pgm_maxval": maxval, "padded_shape": list(payload.shape)}
+    if codec == "openzl":
+        src, zl = os.path.join(td, "a.u16"), os.path.join(td, "a.zl")
+        np.ascontiguousarray(zl_forward(payload), dtype="<u2").tofile(src)
+        run_zli(["compress", "-p", OPENZL_PROFILE, "-l", str(OPENZL_LEVEL), "-f", src, "-o", zl])
+        with open(zl, "rb") as f:
+            fv = struct.unpack("<I", f.read(4))[0] - ZL_MAGIC_BASE
+        return zl, {"file": "raw.zl", "codec": "openzl", "codec_version": zli_info()["version"],
+                    "openzl_format_version": fv if 0 <= fv < 256 else None, "level": OPENZL_LEVEL,
+                    "profile": OPENZL_PROFILE, "transform": "cfa-planes/row-delta/zigzag",
+                    "padded_shape": list(payload.shape)}
+    raise ValueError(f"codec sconosciuto: {codec}")
+
+
+def decode_payload(z, P, jobs, td):
+    codec = P.get("codec", "licmt")                         # archivi 1.0.x: niente campo codec, sempre licmt
+    if codec == "licmt":
+        lict, pgm = os.path.join(td, "a.lict"), os.path.join(td, "a.pgm")
+        with open(lict, "wb") as f:
+            f.write(z.read(P["file"]))
+        run_licmt(["d", "-j", str(jobs), lict, pgm])
+        return read_pgm(pgm)
+    if codec == "openzl":
+        zl, out = os.path.join(td, "a.zl"), os.path.join(td, "a.u16")
+        with open(zl, "wb") as f:
+            f.write(z.read(P["file"]))
+        try:
+            run_zli(["decompress", "-f", zl, "-o", out])
+        except RuntimeError as e:
+            raise RuntimeError(f"{e} (archivio creato con OpenZL {P.get('codec_version')}, formato frame "
+                               f"{P.get('openzl_format_version')}; zli in uso: {zli_info()['version']})") from None
+        H, W = P["padded_shape"]
+        a = np.fromfile(out, dtype="<u2")
+        if a.size != H * W:
+            raise RuntimeError(f"OpenZL ha prodotto {a.size} valori invece di {H * W}")
+        return zl_inverse(a.reshape(2 * H, W // 2).astype(np.uint16), (H, W))
+    raise ValueError(f"codec sconosciuto nell'archivio: {codec}")
+
+
+# ------------------------------------------------------------ miniature
+def preview_image(rp, edge=THUMB_EDGE):
+    """Anteprima RGB (PIL) di un RAW aperto con rawpy: JPEG incorporato ruotato come la foto oppure, se manca o
+    e' minuscolo, sviluppo rapido a mezza risoluzione. edge=None: nessun ridimensionamento."""
+    from PIL import Image, ImageOps
+    import rawpy
+    img = None
+    try:
+        th = rp.extract_thumb()
+        if th.format == rawpy.ThumbFormat.JPEG:
+            img = Image.open(io.BytesIO(th.data)); img.load()
+            if img.getexif().get(0x0112, 1) != 1:
+                img = ImageOps.exif_transpose(img)
+            else:
+                rot = {3: Image.Transpose.ROTATE_180, 5: Image.Transpose.ROTATE_90, 6: Image.Transpose.ROTATE_270}
+                if int(rp.sizes.flip) in rot:
+                    img = img.transpose(rot[int(rp.sizes.flip)])
+        elif th.format == rawpy.ThumbFormat.BITMAP:
+            img = Image.fromarray(th.data)
+    except Exception:
+        img = None
+    if img is None or max(img.size) < min(edge or 1024, 1024) // 2:
+        img = Image.fromarray(rp.postprocess(half_size=True, use_camera_wb=True, output_bps=8))
+    img = img.convert("RGB")
+    if edge:
+        img.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    return img
+
+
+def write_thumbnail(img, path, man, archive_name):
+    """JPEG affiancato all'archivio, con data di scatto e fotocamera (ordinamento corretto nei programmi di foto) e il
+    riferimento all'archivio e all'impronta del file originale in ImageDescription."""
+    c = man.get("core_exif", {})
+    ex = img.getexif()
+    ex[0x010E] = f"rawarch: {archive_name} sha256={man['original']['sha256']}"
+    ex[0x0131] = f"rawarch {__version__}"
+    for tag, key in ((0x010F, "Make"), (0x0110, "Model"), (0x013B, "Artist"), (0x8298, "Copyright")):
+        if str(c.get(key, "")).strip():
+            ex[tag] = str(c[key]).strip()
+    sub = ex.get_ifd(0x8769)
+    if str(c.get("DateTimeOriginal", "")).strip():
+        ex[0x0132] = sub[0x9003] = str(c["DateTimeOriginal"]).strip()
+    if str(c.get("LensModel", "")).strip():
+        sub[0xA434] = str(c["LensModel"]).strip()
+    tmp = path + ".partial"
+    img.save(tmp, "JPEG", quality=82, optimize=True, exif=ex)
+    os.replace(tmp, path)
+    mt = man["original"]["mtime"]; os.utime(path, (mt, mt))
+
+
+def send_to_trash(path):
+    from send2trash import send2trash
+    send2trash(os.path.abspath(path))
 
 
 def jsonable(v, limit=1 << 20):
@@ -262,7 +461,7 @@ def extract_dng_tags(path):
 
 def apply_dng_tags(t, info, vis):
     """Sovrascrive/aggiunge nel DNGTags di pidng i tag originali; ritorna un elenco di avvisi."""
-    from pidng.dng import Type
+    from rawarch_vendor.pidng.dng import Type
     types = {1: Type.Byte, 2: Type.Ascii, 3: Type.Short, 4: Type.Long, 5: Type.Rational, 6: Type.Sbyte,
              7: Type.Undefined, 8: Type.Sshort, 9: Type.Slong, 10: Type.Srational, 11: Type.Float, 12: Type.Double}
     warns = []
@@ -399,11 +598,24 @@ def added_error(raw, final, top, left, pattern, black, g, r):
 
 
 # ------------------------------------------------------------- archive
-def archive_one(path, outdir, mode, jobs, verify=True):
+def _noreport(event, **kw):
+    pass
+
+
+def stage(report, name):
+    """Punto di controllo tra le fasi: interrompe se richiesto, altrimenti segnala la fase."""
+    if _CANCEL.is_set():
+        raise Cancelled()
+    report("stage", stage=name)
+
+
+def archive_one(path, outdir, mode, jobs, verify=True, codec="licmt", thumb=False, report=_noreport):
     import rawpy
     t0 = datetime.datetime.now()
     st = os.stat(path)
+    stage(report, "read")
     meta, blobs, core = extract_metadata(path)
+    thumb_img = None
     with rawpy.imread(path) as rp:
         raw = rp.raw_image.copy()
         s = rp.sizes
@@ -415,6 +627,12 @@ def archive_one(path, outdir, mode, jobs, verify=True):
         wb = [float(x) for x in rp.camera_whitebalance]
         flip = int(s.flip)
         libraw = ".".join(map(str, rawpy.libraw_version))
+        if thumb:
+            stage(report, "thumbnail")
+            try:
+                thumb_img = preview_image(rp)
+            except Exception as e:
+                report("warning", message=f"miniatura non generata: {e}")
     if pattern is None or np.array(pattern).shape != (2, 2) or len(set(chr(desc[p]) for row in pattern for p in row)) != 3:
         raise ValueError("solo sensori Bayer 2x2 RGB sono supportati (niente X-Trans, Foveon, monocromatici)")
     if raw.ndim != 2:
@@ -422,8 +640,14 @@ def archive_one(path, outdir, mode, jobs, verify=True):
     vis = (int(s.top_margin), int(s.left_margin), int(s.height), int(s.width))
     H0, W0 = raw.shape
     padded = np.pad(raw, ((0, H0 & 1), (0, W0 & 1)), mode="edge") if (H0 | W0) & 1 else raw
+    software = {"rawarch": __version__, "libraw": libraw, "rawpy": rawpy.__version__, "numpy": np.__version__}
+    if codec == "licmt":                                     # stessi campi di rawarch 1.0.x
+        software.update(licmt=licmt_info()["version"], lict_bitstream=licmt_info()["bitstream"], rawarch_format=1)
+    else:
+        software.update(zli=zli_info()["version"], rawarch_format=2)
     manifest = {
-        "format": FORMAT, "format_version": FORMAT_VERSION, "mode": mode,
+        # formato 1 invariato per licmt (leggibile da rawarch 1.0.x); 2 per openzl (rifiutato con chiarezza dai lettori 1.0.x)
+        "format": FORMAT, "format_version": 1 if codec == "licmt" else 2, "mode": mode,
         "original": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
                      "sha256": sha256_file(path)},
         "raw": {"shape": [H0, W0], "visible_top_left_h_w": list(vis), "cfa_pattern": pattern,
@@ -431,64 +655,72 @@ def archive_one(path, outdir, mode, jobs, verify=True):
                 "color_matrix_xyz_to_cam": cmat, "camera_wb": wb, "flip": flip,
                 "sha256_pixels_original": sha256_array(raw)},
         "core_exif": core,
-        "software": {"rawarch": __version__, "licmt": licmt_info()["version"],
-                     "lict_bitstream": licmt_info()["bitstream"], "libraw": libraw,
-                     "rawpy": __import__("rawpy").__version__, "numpy": np.__version__,
-                     "rawarch_format": FORMAT_VERSION},
+        "software": software,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
     }
-    with tempfile.TemporaryDirectory() as td:
-        pgm, lict, back = (os.path.join(td, n) for n in ("a.pgm", "a.lict", "b.pgm"))
-        if mode == "lossless":
-            payload, maxval = padded, max(int(padded.max()), 255)
-            final = raw
-        else:
-            vt, vl, vh, vw = vis
-            gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
-            payload, params = lossy_forward(padded, vt, vl, pattern, black, white, gain, read, MODES[mode])
-            maxval = max(int(payload.max()), 255)
-            final = lossy_inverse(payload, vt, vl, pattern, black, white, params)[:H0, :W0]
-            # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
-            err = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0, pattern, black, gain, read)
-            manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4))
-        manifest["raw"]["sha256_pixels_payload"] = sha256_array(final)
-        write_pgm(pgm, payload, maxval)
-        run_licmt(["c", "-b", "-j", str(jobs), pgm, lict])
-        manifest["payload"] = {"file": "raw.lict", "pgm_maxval": maxval, "padded_shape": list(padded.shape)}
-        os.makedirs(outdir, exist_ok=True)
-        out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
-        tmp = out + ".partial"
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
-            z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
-            z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
-            for n, b in blobs.items():
-                z.writestr("metadata_blobs/" + n, b)
-            dngt = extract_dng_tags(path)
-            if dngt is not None:
-                z.writestr("dng_tags.json", json.dumps(dngt, ensure_ascii=False))
-            z.write(lict, "raw.lict")
-            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
-            if os.path.exists(src):
-                z.write(src, "LEGGIMI_rawarch.md")
-        if verify:
-            verify_one(tmp, jobs, quiet=True)
-        os.replace(tmp, out)
+    os.makedirs(outdir, exist_ok=True)
+    out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
+    tmp = out + ".partial"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            if mode == "lossless":
+                payload = padded
+                final = raw
+            else:
+                stage(report, "noise")
+                vt, vl, vh, vw = vis
+                gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
+                payload, params = lossy_forward(padded, vt, vl, pattern, black, white, gain, read, MODES[mode])
+                final = lossy_inverse(payload, vt, vl, pattern, black, white, params)[:H0, :W0]
+                # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
+                err = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0, pattern, black, gain, read)
+                manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4))
+            manifest["raw"]["sha256_pixels_payload"] = sha256_array(final)
+            stage(report, "encode")
+            comp, manifest["payload"] = encode_payload(payload, codec, jobs, td)
+            stage(report, "write")
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
+                z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
+                z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
+                for n, b in blobs.items():
+                    z.writestr("metadata_blobs/" + n, b)
+                dngt = extract_dng_tags(path)
+                if dngt is not None:
+                    z.writestr("dng_tags.json", json.dumps(dngt, ensure_ascii=False))
+                z.write(comp, manifest["payload"]["file"])
+                src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
+                if os.path.exists(src):
+                    z.write(src, "LEGGIMI_rawarch.md")
+            if verify:
+                stage(report, "verify")
+                verify_one(tmp, jobs, quiet=True)
+            os.replace(tmp, out)
+    except Cancelled:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    if thumb_img is not None:
+        try:
+            write_thumbnail(thumb_img, out + ".jpg", manifest, os.path.basename(out))
+        except Exception as e:
+            report("warning", message=f"miniatura non scritta: {e}")
     dt = (datetime.datetime.now() - t0).total_seconds()
     return out, st.st_size, os.path.getsize(out), dt, manifest.get("lossy", {}).get("added_error_sigma")
 
 
 # -------------------------------------------------------- decode/verify
+def read_manifest(path):
+    with zipfile.ZipFile(path) as z:
+        return json.loads(z.read("manifest.json"))
+
+
 def decode_archive(path, jobs):
     with zipfile.ZipFile(path) as z:
         man = json.loads(z.read("manifest.json"))
         if man.get("format") != FORMAT or man.get("format_version", 99) > FORMAT_VERSION:
             raise ValueError("archivio non riconosciuto o di versione piu' recente")
         with tempfile.TemporaryDirectory() as td:
-            lict, pgm = os.path.join(td, "a.lict"), os.path.join(td, "a.pgm")
-            with open(lict, "wb") as f:
-                f.write(z.read(man["payload"]["file"]))
-            run_licmt(["d", "-j", str(jobs), lict, pgm])
-            payload = read_pgm(pgm)
+            payload = decode_payload(z, man["payload"], jobs, td)
         meta = json.loads(z.read("metadata.json"))
         blobs = {n[len("metadata_blobs/"):]: z.read(n) for n in z.namelist() if n.startswith("metadata_blobs/")}
         if "dng_tags.json" in z.namelist():
@@ -509,7 +741,8 @@ def decode_archive(path, jobs):
 def verify_one(path, jobs, quiet=False):
     man, _, _, _ = decode_archive(path, jobs)
     if not quiet:
-        print(f"OK  {path}  ({man['mode']}, originale {man['original']['name']})")
+        print(f"OK  {path}  ({man['mode']}, {man['payload'].get('codec', 'licmt')}, originale {man['original']['name']})")
+    return man
 
 
 # ------------------------------------------------------------- restore
@@ -519,10 +752,11 @@ def rat(x, den=10000):
     return [int(round(float(x) * den)), den]
 
 
-def write_dng(path_noext, man, meta, blobs, raw):
-    from pidng.core import RAW2DNG, DNGTags, Tag
-    from pidng.defs import (PhotometricInterpretation, CalibrationIlluminant, DNGVersion, PreviewColorSpace)
-    from pidng.dng import Type
+def write_dng(path_noext, man, meta, blobs, raw, report=_noreport):
+    # pidng 4.0.9 incluso (solo la parte Python, licenza MIT): stesso DNG su ogni sistema, nessun compilatore su Windows
+    from rawarch_vendor.pidng.core import RAW2DNG, DNGTags, Tag
+    from rawarch_vendor.pidng.defs import (PhotometricInterpretation, CalibrationIlluminant, DNGVersion, PreviewColorSpace)
+    from rawarch_vendor.pidng.dng import Type
     R = man["raw"]; vt, vl, vh, vw = R["visible_top_left_h_w"]
     img = np.ascontiguousarray(raw[vt:vt + vh, vl:vl + vw]).astype(np.uint16)
     desc, pat = R["color_desc"], R["cfa_pattern"]
@@ -565,7 +799,7 @@ def write_dng(path_noext, man, meta, blobs, raw):
         if key in c and str(c[key]).strip():
             t.set(tag, str(c[key]).strip())
     # Software, DNGVersion e DNGBackwardVersion li scrive pidng da solo: non duplicarli
-    t.set(Tag.ImageDescription, f"rawarch {FORMAT_VERSION} ({man['mode']})")
+    t.set(Tag.ImageDescription, f"rawarch {man.get('format_version', 1)} ({man['mode']})")
     t.set(Tag.PreviewColorSpace, PreviewColorSpace.sRGB)
     # DNGPrivateData: tutti i metadati originali (JSON compresso) dentro il DNG stesso
     import zlib
@@ -577,27 +811,41 @@ def write_dng(path_noext, man, meta, blobs, raw):
     if isinstance(meta, dict) and "__dng_tags__" in meta:
         warns = apply_dng_tags(t, meta["__dng_tags__"], (vt, vl, vh, vw))
     for wm in warns:
-        print("  AVVISO:", wm, file=sys.stderr)
+        report("warning", message=wm)
     w = RAW2DNG(); w.options(t, path="", compress=False)
     w.convert(img, filename=path_noext)
 
 
-def restore_one(path, outdir, jobs):
+def dng_name(man):
+    return os.path.splitext(man["original"]["name"])[0] + ".dng"
+
+
+def restore_one(path, outdir, jobs, report=_noreport):
+    stage(report, "decode")
     man, meta, blobs, raw = decode_archive(path, jobs)
+    stage(report, "write")
     os.makedirs(outdir, exist_ok=True)
-    stem = os.path.splitext(man["original"]["name"])[0]
-    noext = os.path.join(outdir, stem)
-    write_dng(noext, man, meta, blobs, raw)
-    out = noext + ".dng"
+    out = os.path.join(outdir, dng_name(man))
+    tmp = out[:-4] + ".partial.dng"                          # nome definitivo solo a DNG completo
+    try:
+        write_dng(tmp[:-4], man, meta, blobs, raw, report)
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     mt = man["original"]["mtime"]; os.utime(out, (mt, mt))
     return out, man
 
 
 # ---------------------------------------------------------------- CLI
-def expand(inputs, exts):
+def expand(inputs, exts, recursive=True, exclude=None):
+    """File con le estensioni indicate; nelle cartelle anche le sottocartelle se recursive. exclude: cartella da
+    saltare (l'uscita, se sta dentro l'ingresso: i DNG ripristinati non vengono riarchiviati per sbaglio)."""
+    ex = os.path.normcase(os.path.abspath(exclude)) if exclude else None
     for p in inputs:
         if os.path.isdir(p):
-            for root, _, files in os.walk(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if recursive and os.path.normcase(os.path.abspath(os.path.join(root, d))) != ex)
                 for f in sorted(files):
                     if os.path.splitext(f)[1].lower() in exts:
                         yield os.path.join(root, f)
@@ -605,61 +853,263 @@ def expand(inputs, exts):
             yield p
 
 
+def out_dir_for(f, inputs, out, keep_tree):
+    """Cartella di uscita di f: con keep_tree replica il percorso relativo alla cartella di ingresso che lo contiene."""
+    if keep_tree:
+        fa = os.path.abspath(f)
+        for p in inputs:
+            pa = os.path.abspath(p)
+            try:
+                inside = os.path.isdir(p) and os.path.commonpath([fa, pa]) == pa
+            except ValueError:                                   # unita' diverse su Windows
+                inside = False
+            if inside:
+                return os.path.normpath(os.path.join(out, os.path.relpath(os.path.dirname(fa), pa)))
+    return out
+
+
+def clashes(targets):
+    """Gruppi di file di ingresso che finirebbero sullo stesso file di uscita."""
+    seen = {}
+    for src, dst in targets:
+        seen.setdefault(os.path.normcase(os.path.abspath(dst)), []).append(src)
+    return [v for v in seen.values() if len(v) > 1]
+
+
+def same_original(rawa, src):
+    try:
+        o = read_manifest(rawa)["original"]
+        return o["size"] == os.path.getsize(src) and o["sha256"] == sha256_file(src)
+    except Exception:
+        return False
+
+
+class Reporter:
+    """Messaggi per le persone (testo) oppure, con --progress json, un evento JSON per riga su stdout (per la GUI)."""
+
+    def __init__(self, as_json):
+        self.json = as_json
+
+    def event(self, event, **kw):
+        if self.json:
+            print(json.dumps(dict(event=event, **kw)), flush=True)
+
+    def text(self, msg, err=False):
+        if not self.json:
+            print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+
+    def fatal(self, msg):
+        self.event("fatal", message=msg)
+        self.text("ERRORE: " + msg, err=True)
+
+    def for_file(self, i):
+        """Callback per archive_one/restore_one: fasi e avvisi del file i."""
+        def report(event, **kw):
+            self.event(event, i=i, **kw)
+            if event == "warning":
+                self.text("  AVVISO: " + kw["message"], err=True)
+        return report
+
+
+_STOP = threading.Event()     # finisci il file in corso, poi fermati
+
+
+def _control_loop():
+    """Comandi dalla GUI sullo stdin: 'stop' (dopo il file in corso) e 'cancel' (subito, file in corso scartato)."""
+    try:
+        for line in sys.stdin:
+            if line.strip() == "stop":
+                _STOP.set()
+            elif line.strip() == "cancel":
+                _STOP.set(); _CANCEL.set()
+                p = _CHILD
+                if p is not None:
+                    p.kill()
+    except Exception:
+        pass
+
+
+def cmd_archive(args, rep):
+    plan = []
+    for f in expand(args.inputs, RAW_EXT, not args.no_recursive, args.out):
+        od = out_dir_for(f, args.inputs, args.out, args.keep_tree)
+        plan.append((f, od, os.path.join(od, os.path.splitext(os.path.basename(f))[0] + ".rawa")))
+    clash = clashes([(f, out) for f, _, out in plan])
+    if clash:
+        rep.fatal("stesso archivio di destinazione per " + "; ".join(", ".join(g) for g in clash)
+                  + ". Usa --keep-tree o rinomina i file: nessun file elaborato.")
+        return 2
+    sizes = [os.path.getsize(f) for f, _, _ in plan]
+    rep.event("start", cmd="archive", total=len(plan), bytes=sum(sizes), codec=args.codec, mode=args.mode)
+    tot_in = tot_out = ok = fails = skipped = 0
+    for i, ((f, od, out), size) in enumerate(zip(plan, sizes)):
+        if _STOP.is_set():
+            rep.event("stopped", remaining=len(plan) - i)
+            break
+        if args.skip_existing and os.path.exists(out):
+            if same_original(out, f):
+                skipped += 1
+                rep.event("skip", i=i, path=f, out=out, bytes=size)
+                rep.text(f"SALTATO  {f}: archivio gia' presente")
+            else:
+                fails += 1
+                msg = f"{out} esiste gia' ma contiene un altro file"
+                rep.event("error", i=i, path=f, message=msg)
+                rep.text(f"ERRORE  {f}: {msg}", err=True)
+            continue
+        rep.event("file", i=i, path=f, bytes=size)
+        report = rep.for_file(i)
+        try:
+            out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify, args.codec, args.thumbs, report)
+        except Cancelled:
+            rep.event("cancelled", i=i, path=f)
+            rep.text("Interrotto: il file in corso non e' stato archiviato.", err=True)
+            return 3
+        except Exception as e:
+            fails += 1
+            rep.event("error", i=i, path=f, message=str(e))
+            rep.text(f"ERRORE  {f}: {e}", err=True)
+            continue
+        trashed = False
+        if args.delete_originals:                                # solo dopo che l'archivio e' verificato e definitivo
+            try:
+                send_to_trash(f); trashed = True
+            except Exception as e:
+                report("warning", message=f"originale non spostato nel cestino: {e}")
+        tot_in += si; tot_out += so; ok += 1
+        thumb = out + ".jpg" if args.thumbs and os.path.exists(out + ".jpg") else None
+        rep.event("done", i=i, path=f, out=out, in_bytes=si, out_bytes=so, seconds=round(dt, 1),
+                  added_error_sigma=err, thumbnail=thumb, trashed=trashed)
+        extra = f", errore aggiunto {err:.3f}σ" if err is not None else ""
+        extra += ", originale nel cestino" if trashed else ""
+        rep.text(f"OK  {f} -> {out}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}")
+    if tot_in:
+        rep.text(f"Totale: {tot_in/1e9:.2f} GB -> {tot_out/1e9:.2f} GB ({100*tot_out/tot_in-100:+.1f}%)")
+    rep.event("summary", ok=ok, failed=fails, skipped=skipped, in_bytes=tot_in, out_bytes=tot_out)
+    return 1 if fails else 0
+
+
+def cmd_restore(args, rep):
+    plan = []
+    for f in expand(args.inputs, {".rawa"}, not args.no_recursive, args.out):
+        try:
+            name = dng_name(read_manifest(f))
+        except Exception:
+            name = os.path.splitext(os.path.basename(f))[0] + ".dng"   # l'errore emergera' alla decodifica
+        od = out_dir_for(f, args.inputs, args.out, args.keep_tree)
+        plan.append((f, od, os.path.join(od, name)))
+    clash = clashes([(f, out) for f, _, out in plan])
+    if clash:
+        rep.fatal("stesso DNG di destinazione per " + "; ".join(", ".join(g) for g in clash)
+                  + ". Usa --keep-tree: nessun file elaborato.")
+        return 2
+    sizes = [os.path.getsize(f) for f, _, _ in plan]
+    rep.event("start", cmd="restore", total=len(plan), bytes=sum(sizes))
+    ok = fails = skipped = 0
+    for i, ((f, od, out), size) in enumerate(zip(plan, sizes)):
+        if _STOP.is_set():
+            rep.event("stopped", remaining=len(plan) - i)
+            break
+        if args.skip_existing and os.path.exists(out):
+            skipped += 1
+            rep.event("skip", i=i, path=f, out=out, bytes=size)
+            rep.text(f"SALTATO  {f}: {out} gia' presente")
+            continue
+        rep.event("file", i=i, path=f, bytes=size)
+        t0 = datetime.datetime.now()
+        try:
+            out, man = restore_one(f, od, args.jobs, rep.for_file(i))
+        except Cancelled:
+            rep.event("cancelled", i=i, path=f)
+            rep.text("Interrotto.", err=True)
+            return 3
+        except Exception as e:
+            fails += 1
+            rep.event("error", i=i, path=f, message=str(e))
+            rep.text(f"ERRORE  {f}: {e}", err=True)
+            continue
+        ok += 1
+        rep.event("done", i=i, path=f, out=out, in_bytes=size, out_bytes=os.path.getsize(out),
+                  seconds=round((datetime.datetime.now() - t0).total_seconds(), 1))
+        rep.text(f"OK  {f} -> {out}")
+    rep.event("summary", ok=ok, failed=fails, skipped=skipped)
+    return 1 if fails else 0
+
+
+def cmd_verify(args, rep):
+    files = list(expand(args.inputs, {".rawa"}, not args.no_recursive))
+    rep.event("start", cmd="verify", total=len(files), bytes=sum(os.path.getsize(f) for f in files))
+    ok = fails = 0
+    for i, f in enumerate(files):
+        if _STOP.is_set():
+            rep.event("stopped", remaining=len(files) - i)
+            break
+        rep.event("file", i=i, path=f, bytes=os.path.getsize(f))
+        try:
+            stage(rep.for_file(i), "verify")
+            man = verify_one(f, args.jobs, quiet=rep.json)
+        except Cancelled:
+            rep.event("cancelled", i=i, path=f)
+            return 3
+        except Exception as e:
+            fails += 1
+            rep.event("error", i=i, path=f, message=str(e))
+            rep.text(f"ERRORE  {f}: {e}", err=True)
+            continue
+        ok += 1
+        rep.event("done", i=i, path=f, mode=man["mode"], codec=man["payload"].get("codec", "licmt"))
+    rep.event("summary", ok=ok, failed=fails, skipped=0)
+    return 1 if fails else 0
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("archive", "restore", "verify"):
-        licmt_info()
+    for s in (sys.stdout, sys.stderr):                       # mai un crash per un carattere non stampabile
+        if s is not None and hasattr(s, "reconfigure"):
+            s.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description="Archiviazione compatta di RAW con ripristino in DNG")
-    ap.add_argument("--version", action="version", version=f"rawarch {__version__} (formato archivio {FORMAT_VERSION})")
+    ap.add_argument("--version", action="version",
+                    version=f"rawarch {__version__} (formati archivio 1-{FORMAT_VERSION})")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("archive"); a.add_argument("inputs", nargs="+"); a.add_argument("-o", "--out", required=True)
     a.add_argument("--mode", choices=list(MODES), default="lossless")
+    a.add_argument("--codec", choices=CODECS, default="licmt",
+                   help="licmt: compressione massima, lento (predefinito); openzl: veloce, richiede zli")
     a.add_argument("--no-verify", action="store_true", help="salta la verifica (SCONSIGLIATO)")
-    a.add_argument("--keep-tree", action="store_true", help="replica la struttura delle sottocartelle")
+    a.add_argument("--thumbs", action="store_true", help="scrive accanto a ogni archivio una miniatura NOME.rawa.jpg")
+    a.add_argument("--delete-originals", action="store_true",
+                   help="sposta nel cestino ogni RAW dopo che il suo archivio e' stato verificato")
     r = sub.add_parser("restore"); r.add_argument("inputs", nargs="+"); r.add_argument("-o", "--out", required=True)
     v = sub.add_parser("verify"); v.add_argument("inputs", nargs="+")
     i = sub.add_parser("info"); i.add_argument("archive")
+    for p in (a, r):
+        p.add_argument("--keep-tree", action="store_true", help="replica la struttura delle sottocartelle")
+        p.add_argument("--skip-existing", action="store_true", help="salta i file gia' elaborati (per riprendere un lavoro)")
     for p in (a, r, v):
+        p.add_argument("--no-recursive", action="store_true", help="non entrare nelle sottocartelle")
         p.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
+        p.add_argument("--progress", choices=["text", "json"], default="text",
+                       help="json: un evento per riga su stdout e comandi stop/cancel sullo stdin (usato dalla GUI)")
     args = ap.parse_args()
-    fails = 0
-    if args.cmd == "archive":
-        tot_in = tot_out = 0
-        for f in expand(args.inputs, RAW_EXT):
-            od = args.out
-            if args.keep_tree:
-                base = next((p for p in args.inputs if os.path.isdir(p) and os.path.abspath(f).startswith(os.path.abspath(p))), None)
-                if base:
-                    od = os.path.join(args.out, os.path.relpath(os.path.dirname(f), base))
-            try:
-                out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify)
-                tot_in += si; tot_out += so
-                extra = f", errore aggiunto {err:.3f}σ" if err is not None else ""
-                print(f"OK  {f} -> {out}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}", flush=True)
-            except Exception as e:
-                fails += 1
-                print(f"ERRORE  {f}: {e}", file=sys.stderr, flush=True)
-        if tot_in:
-            print(f"Totale: {tot_in/1e9:.2f} GB -> {tot_out/1e9:.2f} GB ({100*tot_out/tot_in-100:+.1f}%)")
-    elif args.cmd == "restore":
-        for f in expand(args.inputs, {".rawa"}):
-            try:
-                out, man = restore_one(f, args.out, args.jobs)
-                print(f"OK  {f} -> {out}", flush=True)
-            except Exception as e:
-                fails += 1
-                print(f"ERRORE  {f}: {e}", file=sys.stderr, flush=True)
-    elif args.cmd == "verify":
-        for f in expand(args.inputs, {".rawa"}):
-            try:
-                verify_one(f, args.jobs)
-            except Exception as e:
-                fails += 1
-                print(f"ERRORE  {f}: {e}", file=sys.stderr, flush=True)
-    elif args.cmd == "info":
-        with zipfile.ZipFile(args.archive) as z:
-            man = json.loads(z.read("manifest.json"))
-        print(json.dumps(man, indent=1, ensure_ascii=False))
-    sys.exit(1 if fails else 0)
+    if args.cmd == "archive" and args.delete_originals and args.no_verify:
+        ap.error("--delete-originals richiede la verifica: non si puo' usare con --no-verify")
+    if args.cmd == "info":
+        print(json.dumps(read_manifest(args.archive), indent=1, ensure_ascii=False))
+        sys.exit(0)
+    rep = Reporter(args.progress == "json")
+    if rep.json:
+        threading.Thread(target=_control_loop, daemon=True).start()
+    try:
+        if args.cmd == "archive":
+            codec_info(args.codec)                           # codec mancante: errore subito, non a ogni file
+            code = cmd_archive(args, rep)
+        elif args.cmd == "restore":
+            code = cmd_restore(args, rep)
+        else:
+            code = cmd_verify(args, rep)
+    except ToolError as e:
+        rep.fatal(str(e))
+        code = 2
+    sys.exit(code)
 
 
 if __name__ == "__main__":

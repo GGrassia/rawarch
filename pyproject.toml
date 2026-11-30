@@ -4,13 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rawarch"
-version = "1.0.2"
+version = "1.1.0"
 description = "Compact archiving of camera RAW files (CR3, ARW, DNG, ...) with restore to DNG"
 requires-python = ">=3.9"
-dependencies = ["rawpy>=0.18", "numpy>=1.21", "tifffile>=2022.1", "pidng>=4.0"]
+dependencies = ["rawpy>=0.18", "numpy>=1.21", "tifffile>=2022.1", "Pillow>=9.0", "send2trash>=1.8"]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.5"]
 
 [project.scripts]
 rawarch = "rawarch:main"
 
+[project.gui-scripts]
+rawarch-gui = "rawarch_gui:main"
+
 [tool.setuptools]
-py-modules = ["rawarch"]
+py-modules = ["rawarch", "rawarch_gui"]
+packages = ["rawarch_vendor", "rawarch_vendor.pidng"]
+
+[tool.setuptools.package-data]
+"rawarch_vendor.pidng" = ["LICENSE"]
