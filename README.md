@@ -36,7 +36,7 @@ Il guadagno dipende molto da fotocamera e ISO:
 
 rawarch usa il compressore **licmt**, che è un progetto separato (cartella `../licmt`). Va compilato e testato per primo.
 
-Requisiti: Python ≥ 3.9, un compilatore C (gcc o clang), sistema a 64 bit (Linux, macOS, oppure WSL su Windows).
+Requisiti: Python ≥ 3.9, un compilatore C (gcc o clang), sistema a 64 bit: Linux, macOS o **Windows** (nativo, vedi sotto).
 
 ```bash
 cd licmt
@@ -46,6 +46,8 @@ pip install -r requirements.txt        # oppure: pip install .   (installa anche
 python3 tests/test_end_to_end.py       # test completo su un DNG sintetico, meno di un minuto
 python3 rawarch.py --version
 ```
+
+**Windows nativo:** compila licmt con `build-windows.bat` (serve gcc MinGW-w64, per esempio da MSYS2 o WinLibs) oppure usa un `licmt.exe` già compilato, poi esegui `python tests\selftest.py` e `python tests\run_vectors.py` nella cartella licmt: **devono passare entrambi prima di usare gli archivi su quella macchina**. Il resto è identico: `pip install -r requirements.txt` e `python rawarch.py ...`.
 
 rawarch cerca `licmt` in quest'ordine: variabile `RAWARCH_LICMT`, accanto a `rawarch.py`, nel progetto affiancato `../licmt/licmt`, nel `PATH`. All'avvio controlla la versione del bitstream di licmt, e ogni archivio registra le versioni di rawarch e licmt usate.
 
@@ -143,7 +145,7 @@ Il ripristino richiede circa metà di quei tempi.
 - Compila **sempre** con il `Makefile` fornito, che usa `-O2 -ffp-contract=off -fno-fast-math`.
 - **Mai** `-ffast-math`, mai x87 a 32 bit. Il codice si rifiuta di compilare in questi casi.
 - Esempio reale, verificato durante lo sviluppo: compilando con `-O3 -march=native` **senza** `-ffp-contract=off`, `licmt` funziona perfettamente con sé stesso, ma produce un flusso diverso. Un archivio creato con quella versione non si leggerebbe con la versione standard, e viceversa. il self-test di licmt (`make test`) intercetta proprio questo caso.
-- Testato solo su x86-64 Linux, con gcc. **Prima di affidarti a un Mac Apple Silicon o ARM**, esegui `make test` di licmt e prova a ripristinare su quella macchina un archivio creato su un'altra.
+- Testato su x86-64 Linux con gcc; la build Windows (MinGW-w64) compila ma va verificata con i test sulla macchina Windows. **Prima di affidarti a un Mac Apple Silicon o ARM**, esegui `make test` di licmt e prova a ripristinare su quella macchina un archivio creato su un'altra.
 
 ### 6.2 Non si riottiene il file originale
 

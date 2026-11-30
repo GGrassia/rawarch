@@ -4,6 +4,10 @@ Versions follow semantic versioning for the *tool*. The *archive format* has its
 (`format_version` in each archive's manifest, currently 1). Readers must keep supporting every format version
 for which archives exist.
 
+## 1.0.2 — 2026-11-30
+- Windows: finds `licmt.exe` (next to the script, in the sibling `../licmt` project or on `PATH`).
+- Works with licmt 1.1.0 (threads, native Windows build); bitstream LICT 1 unchanged.
+
 ## 1.0.1 — 2026-11-30
 - Fix: the "added error" reported in lossy modes is now measured on the visible image area only. Before, it also
   included masked borders and padding (e.g. ~3.75 M zero-valued padding pixels in Sony ARW files), which produced

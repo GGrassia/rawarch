@@ -15,7 +15,7 @@ import numpy as np
 
 FORMAT = "rawarch"
 FORMAT_VERSION = 1
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
 RAW_EXT = {".cr3", ".cr2", ".arw", ".nef", ".raf", ".orf", ".rw2", ".pef", ".dng", ".srw"}
@@ -41,10 +41,10 @@ def sha256_array(a):
 
 def find_licmt():
     here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.environ.get("RAWARCH_LICMT"),
-             os.path.join(here, "licmt"),
-             os.path.join(here, "..", "licmt", "licmt"),          # progetto licmt affiancato
-             shutil.which("licmt")]
+    cands = [os.environ.get("RAWARCH_LICMT")]
+    for base in (os.path.join(here, "licmt"), os.path.join(here, "..", "licmt", "licmt")):   # accanto / progetto affiancato
+        cands += [base + ".exe", base] if os.name == "nt" else [base, base + ".exe"]
+    cands.append(shutil.which("licmt"))                       # su Windows which() trova anche licmt.exe
     for c in cands:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return os.path.abspath(c)
