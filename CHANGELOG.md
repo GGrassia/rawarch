@@ -1,17 +1,75 @@
 # Changelog — rawarch
 
 Versions follow semantic versioning for the *tool*. The *archive format* has its own version number
-(`format_version` in each archive's manifest: 1 = licmt payload, 2 = OpenZL payload). Readers must keep supporting
+(`format_version` in each archive's manifest: 1 = rawarch 1.0.x, 2 = rawarch ≥ 1.1.0). Readers must keep supporting
 every format version for which archives exist.
 
 ## 1.1.0 — 2026-11-30
-- **OpenZL codec** (`--codec openzl`): fast lossless compression through the OpenZL `zli` program, at its maximum
-  level (22), after a reversible transform (CFA planes, row delta, zigzag). A few seconds per photo instead of minutes;
-  archives are larger than with licmt (measured: −7 % CR3, −25 % ARW lossless, vs −13 % / −37 % with licmt).
-  Combines with every mode. These archives are **format 2** (rawarch 1.0.x refuses them with a clear message);
-  licmt archives are still format 1, identical to 1.0.x.
+Archive format **2** for every new archive (lossless included); format 1 archives still decode exactly as with 1.0.x
+(checked by `tests/test_compat.py` on archives made by 1.0.2). rawarch 1.0.x refuses format 2 archives instead of
+misreading them. licmt and its bitstream (LICT 1) are unchanged.
+
+### Fix: lossy modes over-quantized deep shadows
+- The 1.0.x transform `T = (2/g)·sqrt(g·(S+o) + r)` used an offset `o = max(200, 6·sqrt(r))` to keep values below black
+  valid, but `o` also entered the noise term: near black the step was k·sqrt(g·o + r) instead of k·sqrt(r). The
+  reported mean error hid it. New transform **`anscombe_c1`**: the same root for S ≥ 0 and, below black, a straight
+  line with the same value and slope at S = 0, so the step is k·σ at every level. Recorded as `lossy.transform`;
+  archives without it decode with the old `offset_v1` transform and their stored `o`.
+- New `lossy.error_by_band`: share of pixels and RMS added error (σ) for the bands ≤0, 1–9, 10–99, 100–999, 1000+ DN
+  above black. The CLI prints the worst band (among those with ≥ 0.5 % of the pixels) next to the mean.
+- Measured on the visible area, per band (worst band with ≥ 0.5 % of pixels; limits 0.20σ for q050, 0.11σ for q025):
+
+  | File | q050 1.0.2 | q050 1.1.0 | q025 1.0.2 | q025 1.1.0 |
+  |---|---|---|---|---|
+  | Nikon D3S ISO 3200 (`iss030e122639.NEF`) | 1.28σ (≤0 DN), 0.74σ (1–9) | 0.18σ | 0.42σ (1–9) | 0.08σ |
+  | Nikon D4 ISO 6400 (`iss042e297200.NEF`) | 1.00σ (≤0), 0.98σ (1–9) | 0.15σ | 1.00σ (≤0), 0.47σ (1–9) | 0.09σ |
+  | Fujifilm X-T1 X-Trans (`sample.RAF`) | — (unsupported) | 0.15σ | — | 0.09σ |
+
+- **Lossy archives get larger**, as expected (archive sizes, MB, 1.0.2 → 1.1.0):
+
+  | File | licmt q025 | licmt q050 | OpenZL q025 | OpenZL q050 |
+  |---|---|---|---|---|
+  | D3S ISO 3200 NEF (12 MP, 10.7 MB) | 4.83 → 6.93 (+43 %) | 3.32 → 5.38 (+62 %) | 5.53 → 7.54 (+36 %) | 4.42 → 6.26 (+42 %) |
+  | D4 ISO 6400 NEF (16 MP, 17.2 MB) | 6.68 → 9.36 (+40 %) | 4.77 → 7.31 (+53 %) | 8.07 → 10.53 (+31 %) | 6.04 → 8.38 (+39 %) |
+  | X-T1 RAF (16 MP, 33.8 MB) | — → 11.57 | — → 9.53 | — → 13.92 | — → 11.82 |
+
+  Lossless sizes are unchanged. Both NEFs are dark, high-ISO scenes (≈ 70 % of pixels within 100 DN of black), the
+  worst case for the increase. Not measured here: Canon R5 CR3, Sony ARW, DJI DNG (owner's files), so it is still
+  open whether the CR3 shadows were affected as predicted. With very low read noise the q025 step drops below 1 DN
+  (D3S: k·σ ≈ 0.4 DN at black), so dark pixels are kept exactly, which costs bits without adding precision. Whether
+  to enforce a minimum step of 1 DN is still an open question.
+- Old lossy archives are never rewritten. Re-archive dark photos from the originals if you still have them.
+
+### Fujifilm X-Trans
+- 6×6 X-Trans sensors are accepted (CFA check: n×n with n ∈ {2, 6}, exactly R, G and B; everything else is refused
+  with a clear message). `raw.cfa_repeat` records [2, 2] or [6, 6].
+- Payload layout recorded in `payload.layout` with `payload.shape`: licmt always uses its 2×2 mode `-b`
+  (`bayer2x2`); OpenZL splits X-Trans into 36 phase planes (`phase6x6`) before the row delta. sample.RAF pixel
+  stream: licmt 17.19 MB, OpenZL 19.93 MB (2×2 planes: 23.85 MB; uncompressed in the RAF: 32.91 MB). Padding (edge
+  replication to a multiple of the layout's cell) now happens in the codec layer.
+- Black levels per phase of the n×n pattern, relative to the visible origin.
+- Noise model: new generic estimator over pairs of adjacent pixels of the same colour (horizontal, vertical,
+  diagonal), each pixel in at most one pair; per-pair-type variance in flat blocks, same level bands and 5th-percentile
+  fit as before. On Bayer files it agrees with the 1.0.x G1−G2 fit within 1.5 % (D3S: g +0.7 %, r +1.5 %; D4: g −0.6 %,
+  r 0.0 %; CR3, ARW, DJI not checked here); on synthetic X-Trans and Bayer images it recovers the true model. The
+  1.0.x fit is kept as `fit_noise_g1g2` for comparison.
+- Restored DNG: `CFARepeatPatternDim` [6, 6], 36-byte `CFAPattern`, `BlackLevelRepeatDim` [1, 1] with one value when
+  all channels are equal (else [6, 6]). sample.RAF: lossless round trip identical (`raw_image_visible` and
+  `raw_pattern` through rawpy), both codecs. Not yet checked by hand in Lightroom, darktable or RawTherapee.
+- RAF metadata: the RAF header (six big-endian uint32 at byte 84) gives the embedded JPEG, whose EXIF fills
+  `core_exif`; the RAF header, the CFA header block and the EXIF block are stored verbatim in `metadata_blobs/`.
+  Tested on an uncompressed RAF (X-T1); compressed RAFs from newer bodies are untested.
+
+### OpenZL codec, now the default
+- **OpenZL codec**: fast lossless compression through the OpenZL `zli` program, at its maximum
+  level (22), after a reversible transform (phase planes, row delta, zigzag). A few seconds per photo instead of
+  minutes; archives are larger than with licmt (measured: −7 % CR3, −25 % ARW lossless, vs −13 % / −37 % with licmt).
+  Combines with every mode. **Default codec** of CLI and GUI; licmt (`--codec licmt`) is the experimental high-ratio
+  codec.
 - The manifest records the payload codec and its version (`payload.codec`, `codec_version`; for OpenZL also the frame
   format version, level, profile and transform); decoding picks the codec from it.
+
+### Other
 - **GUI** (`rawarch_gui.py`, or `rawarch-gui` after `pip install .[gui]`; PySide6): source/output folders with drag &
   drop, subfolders, codec and mode with size and time estimates, thumbnails, delete originals (with confirmation),
   thumbnail grid, viewer with metadata, restore and verify, progress with ETA, stop/cancel, keeps the computer
@@ -27,8 +85,11 @@ every format version for which archives exist.
   `../dist/<windows|macos|linux>/`, `PATH`. A missing or incompatible tool is a clear error per command, not a crash.
 - pidng 4.0.9 (pure-Python part, MIT licence) is included in `rawarch_vendor/`: no C compiler needed on Windows, and
   the same DNG writer on every system. New dependencies: Pillow, send2trash.
-- Tests: `tests/test_end_to_end.py` covers both codecs × all modes and the new CLI options; `tests/test_gui.py`
-  (pytest-qt) drives the GUI with real jobs.
+- Tests: `tests/test_end_to_end.py` covers both codecs × all modes and the new CLI options, the `anscombe_c1`
+  transform (continuity at black, monotonicity, error within one step, saturation), a dark astro-like scene with
+  per-band limits, a synthetic X-Trans DNG (round trip, noise model, lossy limits, restored pattern) and the CFA check;
+  `tests/test_compat.py` decodes format 1 fixtures made by rawarch 1.0.2 (`tests/fixtures/`, built once by
+  `tests/make_fixtures.py`); `tests/test_gui.py` (pytest-qt) drives the GUI with real jobs.
 
 ## 1.0.2 — 2026-11-30
 - Windows: finds `licmt.exe` (next to the script, in the sibling `../licmt` project or on `PATH`).

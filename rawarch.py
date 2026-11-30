@@ -2,7 +2,7 @@
 """
 rawarch - archiviazione compatta di file RAW (CR3, ARW, ...) con ripristino in DNG.
 
-  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050] [--codec licmt|openzl]
+  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050] [--codec openzl|licmt]
   rawarch.py restore ARCHIVI_O_CARTELLE... -o CARTELLA_DNG
   rawarch.py verify  ARCHIVI_O_CARTELLE...
   rawarch.py info    ARCHIVIO
@@ -14,11 +14,16 @@ import argparse, base64, datetime, hashlib, io, json, logging, os, re, shutil, s
 import numpy as np
 
 FORMAT = "rawarch"
-FORMAT_VERSION = 2            # massima versione letta; si scrive 1 con licmt (invariato), 2 con openzl
+FORMAT_VERSION = 2            # versione scritta e massima letta; il formato 1 (rawarch 1.0.x) resta leggibile
 __version__ = "1.1.0"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
-CODECS = ("licmt", "openzl")
+CODECS = ("openzl", "licmt")  # il primo e' il predefinito
+CFA_SIZES = (2, 6)            # Bayer 2x2, Fujifilm X-Trans 6x6
+# fasce di livello sopra il nero (DN) per il rapporto dell'errore aggiunto, con i confini tra una fascia e l'altra
+ERROR_BANDS = ("<=0", "1-9", "10-99", "100-999", "1000+")
+ERROR_BAND_EDGES = (0.5, 9.5, 99.5, 999.5)
+BAND_MIN_SHARE = 0.005        # fasce con meno pixel di cosi' non contano per la "peggiore"
 OPENZL_LEVEL = 22             # livello massimo di OpenZL (stesso intervallo di zstd)
 OPENZL_PROFILE = "le-u16"
 ZL_MAGIC_BASE = 0xD7B1A5C0    # i frame OpenZL iniziano con base + versione del formato (little-endian)
@@ -185,48 +190,66 @@ def read_pgm(path):
 
 
 # ------------------------------------------------------- codec del payload
-def zl_forward(a):
-    """Trasformazione prima di OpenZL: i quattro piani CFA uno sotto l'altro, differenza con la riga precedente,
-    zigzag. Tutto modulo 2^16, quindi esattamente invertibile per qualunque valore."""
-    p = np.concatenate([a[i::2, j::2] for i in (0, 1) for j in (0, 1)], axis=0)
+LAYOUTS = {"bayer2x2": 2, "phase6x6": 6}   # disposizione del payload -> lato della cella che lo divide in piani
+
+
+def zl_forward(a, n=2):
+    """Trasformazione prima di OpenZL: gli n*n piani di fase a[dy::n, dx::n] (dy, poi dx crescenti) uno sotto l'altro,
+    differenza con la riga precedente, zigzag. Tutto modulo 2^16, quindi esattamente invertibile per qualunque valore.
+    Richiede dimensioni multiple di n."""
+    p = np.concatenate([a[i::n, j::n] for i in range(n) for j in range(n)], axis=0)
     d = np.diff(p, axis=0, prepend=np.zeros((1, p.shape[1]), np.uint16)).view(np.int16)
     return ((d << 1) ^ (d >> 15)).view(np.uint16)
 
 
-def zl_inverse(z, shape):
+def zl_inverse(z, shape, n=2):
     H, W = shape
     d = (z >> 1) ^ -(z & 1)                                  # zigzag inverso, in uint16
     p = np.cumsum(d, axis=0, dtype=np.uint16)                # somma cumulativa modulo 2^16
     out = np.empty((H, W), np.uint16)
-    for k, (i, j) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
-        out[i::2, j::2] = p[k * (H // 2):(k + 1) * (H // 2)]
+    for k, (i, j) in enumerate((i, j) for i in range(n) for j in range(n)):
+        out[i::n, j::n] = p[k * (H // n):(k + 1) * (H // n)]
     return out
 
 
-def encode_payload(payload, codec, jobs, td):
-    """Comprime il payload (uint16, dimensioni pari). Ritorna (file compresso, voce 'payload' del manifesto)."""
+def payload_layout(codec, n):
+    """licmt usa sempre la sua modalita' -b (piani 2x2: la migliore misurata anche su X-Trans); OpenZL i piani di fase
+    della cella CFA (36 per X-Trans: -15 % rispetto ai piani 2x2)."""
+    return "bayer2x2" if codec == "licmt" or n == 2 else "phase6x6"
+
+
+def encode_payload(a, codec, layout, jobs, td):
+    """Comprime l'array uint16 a (forma del sensore), riempito per replica del bordo fino a multipli del lato della
+    disposizione. Ritorna (file compresso, voce 'payload' del manifesto)."""
+    n = LAYOUTS[layout]
+    H, W = a.shape
+    payload = np.pad(a, ((0, -H % n), (0, -W % n)), mode="edge") if H % n or W % n else a
+    common = {"layout": layout, "shape": [H, W], "padded_shape": list(payload.shape)}
     if codec == "licmt":
         maxval = max(int(payload.max()), 255)
         pgm, lict = os.path.join(td, "a.pgm"), os.path.join(td, "a.lict")
         write_pgm(pgm, payload, maxval)
         run_licmt(["c", "-b", "-j", str(jobs), pgm, lict])
-        return lict, {"file": "raw.lict", "codec": "licmt", "codec_version": licmt_info()["version"],
-                      "lict_bitstream": licmt_info()["bitstream"], "pgm_maxval": maxval, "padded_shape": list(payload.shape)}
+        return lict, dict({"file": "raw.lict", "codec": "licmt", "codec_version": licmt_info()["version"],
+                           "lict_bitstream": licmt_info()["bitstream"], "pgm_maxval": maxval}, **common)
     if codec == "openzl":
         src, zl = os.path.join(td, "a.u16"), os.path.join(td, "a.zl")
-        np.ascontiguousarray(zl_forward(payload), dtype="<u2").tofile(src)
+        np.ascontiguousarray(zl_forward(payload, n), dtype="<u2").tofile(src)
         run_zli(["compress", "-p", OPENZL_PROFILE, "-l", str(OPENZL_LEVEL), "-f", src, "-o", zl])
         with open(zl, "rb") as f:
             fv = struct.unpack("<I", f.read(4))[0] - ZL_MAGIC_BASE
-        return zl, {"file": "raw.zl", "codec": "openzl", "codec_version": zli_info()["version"],
-                    "openzl_format_version": fv if 0 <= fv < 256 else None, "level": OPENZL_LEVEL,
-                    "profile": OPENZL_PROFILE, "transform": "cfa-planes/row-delta/zigzag",
-                    "padded_shape": list(payload.shape)}
+        return zl, dict({"file": "raw.zl", "codec": "openzl", "codec_version": zli_info()["version"],
+                         "openzl_format_version": fv if 0 <= fv < 256 else None, "level": OPENZL_LEVEL,
+                         "profile": OPENZL_PROFILE, "transform": "phase-planes/row-delta/zigzag"}, **common)
     raise ValueError(f"codec sconosciuto: {codec}")
 
 
 def decode_payload(z, P, jobs, td):
+    """Array decodificato nella forma riempita (padded_shape); chi chiama lo ritaglia alla forma del sensore."""
     codec = P.get("codec", "licmt")                         # archivi 1.0.x: niente campo codec, sempre licmt
+    layout = P.get("layout", "bayer2x2")                    # ... e niente layout: piani 2x2 di licmt -b
+    if layout not in LAYOUTS:
+        raise ValueError(f"disposizione del payload sconosciuta nell'archivio: {layout}")
     if codec == "licmt":
         lict, pgm = os.path.join(td, "a.lict"), os.path.join(td, "a.pgm")
         with open(lict, "wb") as f:
@@ -243,10 +266,11 @@ def decode_payload(z, P, jobs, td):
             raise RuntimeError(f"{e} (archivio creato con OpenZL {P.get('codec_version')}, formato frame "
                                f"{P.get('openzl_format_version')}; zli in uso: {zli_info()['version']})") from None
         H, W = P["padded_shape"]
+        n = LAYOUTS[layout]
         a = np.fromfile(out, dtype="<u2")
         if a.size != H * W:
             raise RuntimeError(f"OpenZL ha prodotto {a.size} valori invece di {H * W}")
-        return zl_inverse(a.reshape(2 * H, W // 2).astype(np.uint16), (H, W))
+        return zl_inverse(a.reshape(n * H, W // n).astype(np.uint16), (H, W), n)
     raise ValueError(f"codec sconosciuto nell'archivio: {codec}")
 
 
@@ -360,12 +384,59 @@ def tiff_tags(blob):
     return out
 
 
+def jpeg_exif(jpg):
+    """Blocco TIFF dell'EXIF (segmento APP1 'Exif\\0\\0') di un JPEG, o None."""
+    o = 2 if jpg[:2] == b"\xff\xd8" else len(jpg)
+    while o + 4 <= len(jpg) and jpg[o] == 0xFF:
+        marker, size = jpg[o + 1], struct.unpack(">H", jpg[o + 2:o + 4])[0]
+        if marker == 0xE1 and jpg[o + 4:o + 10] == b"Exif\x00\x00":
+            return jpg[o + 10:o + 2 + size]
+        if marker in (0xDA, 0xD9):                            # inizio dei dati compressi: niente piu' intestazioni
+            break
+        o += 2 + size
+    return None
+
+
+def raf_metadata(path):
+    """Fujifilm RAF (ne' TIFF ne' ISO-BMFF): intestazione con sei uint32 big-endian a 84 byte (JPEG incorporato,
+    intestazione CFA, dati CFA: posizione e lunghezza). L'EXIF sta nel JPEG incorporato."""
+    with open(path, "rb") as f:
+        head = f.read(108)
+        jo, jl, ho, hl, co, cl = struct.unpack(">6I", head[84:108])
+        f.seek(jo); jpg = f.read(jl)
+        f.seek(ho); cfa_hdr = f.read(hl)
+        f.seek(0); raf_hdr = f.read(jo)
+    meta = {"RAF": {"format_version": head[16:20].decode("latin1"), "directory_version": head[60:64].decode("latin1"),
+                    "camera": head[28:60].rstrip(b"\x00").decode("latin1"),
+                    "jpeg_offset": jo, "jpeg_length": jl, "cfa_header_offset": ho, "cfa_header_length": hl,
+                    "cfa_offset": co, "cfa_length": cl}}
+    blobs = {"RAF_header.bin": raf_hdr, "RAF_CFA_header.bin": cfa_hdr}
+    exif = jpeg_exif(jpg)
+    flat = {}
+    if exif is not None:
+        blobs["EXIF.tiff"] = exif
+        meta["IFD0"] = tiff_tags(exif)
+        flat.update(meta["IFD0"])
+        if isinstance(flat.get("ExifTag"), dict):
+            flat.update(flat["ExifTag"])
+        if isinstance(flat.get("GPSTag"), dict):
+            flat["GPS"] = flat["GPSTag"]
+    else:
+        meta["__errore__"] = "EXIF non trovato nel JPEG incorporato"
+    return meta, blobs, flat
+
+
 def extract_metadata(path):
     """Ritorna (metadati_json, blob_verbatim{nome: bytes}, core_exif)."""
     with open(path, "rb") as f:
         head = f.read(64)
     meta, blobs = {}, {}
-    if head[4:8] == b"ftyp" and b"crx" in head[8:16]:          # Canon CR3
+    if head[:16] == b"FUJIFILMCCD-RAW ":                        # Fujifilm RAF
+        try:
+            meta, blobs, flat = raf_metadata(path)
+        except Exception as e:                                   # i pixel si archiviano comunque
+            meta, flat = {"__errore__": f"intestazione RAF non leggibile: {e}"}, {}
+    elif head[4:8] == b"ftyp" and b"crx" in head[8:16]:        # Canon CR3
         data = open(path, "rb").read()
         found = {}
         iso_boxes(data, 0, len(data), {"CMT1", "CMT2", "CMT3", "CMT4"}, found)
@@ -405,8 +476,11 @@ def extract_metadata(path):
                        "SubsecTimeOriginal": ["SubsecTimeOriginal", "SubSecTimeOriginal"],
                        "ExposureBiasValue": ["ExposureBiasValue"], "Artist": ["Artist"], "Copyright": ["Copyright"]}.items():
         for n in names:
-            if n in flat and flat[n] not in (None, "", b""):
-                core[key] = flat[n]; break
+            v = flat.get(n)
+            if isinstance(v, (str, bytes)):
+                v = v.strip("\x00 " if isinstance(v, str) else b"\x00 ") or None   # es. Copyright "\x00" nei RAF
+            if v is not None:
+                core[key] = v; break
     return jsonable(meta), blobs, jsonable(core)
 
 
@@ -509,24 +583,79 @@ def apply_dng_tags(t, info, vis):
 
 
 # ---------------------------------------------------- modello di rumore
+def check_cfa(pattern, desc):
+    """Lato n della cella CFA (2 Bayer, 6 X-Trans); errore chiaro per ogni altro sensore."""
+    a = np.array(pattern) if pattern is not None else None
+    if a is None or a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] not in CFA_SIZES \
+            or sorted(set(chr(desc[p]) for p in a.ravel())) != ["B", "G", "R"]:
+        shape = "x".join(map(str, a.shape)) if a is not None else "nessuno"
+        raise ValueError(f"schema CFA non supportato ({shape}): solo Bayer 2x2 e X-Trans 6x6 RGB "
+                         "(niente Foveon, monocromatici, CFA a 4 colori)")
+    return a.shape[0]
+
+
+def same_colour_pairs(pattern, desc):
+    """Coppie di fasi della cella CFA vicine (orizzontale, verticale, diagonali) e dello stesso colore, scelte in modo
+    che ogni pixel stia in una sola coppia: [(i, j, dy, dx)], primo pixel alla fase (i, j), secondo a (+dy, +dx)."""
+    n = len(pattern)
+    col = lambda i, j: chr(desc[pattern[i % n][j % n]])
+    used, pairs = set(), []
+    for i in range(n):
+        for j in range(n):
+            if (i, j) in used:
+                continue
+            for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+                q = ((i + dy) % n, (j + dx) % n)
+                if q != (i, j) and q not in used and col(i, j) == col(*q):
+                    pairs.append((i, j, dy, dx)); used |= {(i, j), q}
+                    break
+    return pairs
+
+
 def fit_noise(vis, pattern, desc, black):
-    """Stima sigma^2 = g*S + r dai due verdi del mosaico (differenze G1-G2 in blocchi piatti)."""
-    h, w = vis.shape[0] // 2 * 2, vis.shape[1] // 2 * 2
-    v = vis[:h, :w].astype(np.float64)
-    gpos = [(i, j) for i in range(2) for j in range(2) if chr(desc[pattern[i][j]]) == "G"]
-    if len(gpos) != 2:
-        raise ValueError("schema CFA senza due verdi: modalita' lossy non supportata")
-    (a, b), (c, d) = gpos
-    g1, g2 = v[a::2, b::2], v[c::2, d::2]
-    bg = (black[pattern[a][b]] + black[pattern[c][d]]) / 2
-    B = 8
-    H, W = (g1.shape[0] // B) * B, (g1.shape[1] // B) * B
-    blk = lambda x: x[:H, :W].reshape(H // B, B, W // B, B).transpose(0, 2, 1, 3).reshape(-1, B * B)
-    dvar = blk(g1 - g2).var(1) / 2
-    m = blk((g1 + g2) / 2 - bg).mean(1)
+    """Stima sigma^2 = g*S + r per un mosaico qualunque: differenze tra pixel vicini dello stesso colore
+    (var(diff)/2) in blocchi piatti, a fasce di livello, percentile basso. Elabora poche righe per volta (RAM)."""
+    n = len(pattern)
+    pairs = same_colour_pairs(pattern, desc)
+    if not pairs:
+        raise ValueError("schema CFA senza pixel vicini dello stesso colore: modalita' lossy non supportata")
+    P = len(pairs)
+    Bc = max(2, int(round(8 / np.sqrt(P))))                  # celle per lato del blocco: circa 64 differenze per blocco
+    h, w = vis.shape
+    Hb, Wb = ((h - 1) // n) // Bc, ((w - 1) // n - 1) // Bc  # blocchi interi con il vicino dentro l'immagine
+    if Hb < 1 or Wb < 1:
+        raise ValueError("immagine troppo piccola per stimare il rumore")
+    dvars, ms = [], []
+    step = max(1, 256 // (n * Bc))                           # righe di blocchi per passata
+    for b0 in range(0, Hb, step):
+        b1 = min(b0 + step, Hb)
+        c0, c1, nc = b0 * Bc, b1 * Bc, Wb * Bc
+        D, L = [], []
+        for i, j, dy, dx in pairs:
+            a = vis[i + n * c0:i + n * c1:n, n + j:n + j + n * nc:n].astype(np.float64)
+            b = vis[i + dy + n * c0:i + dy + n * c1:n, n + j + dx:n + j + dx + n * nc:n].astype(np.float64)
+            D.append(a - b)
+            L.append((a + b) / 2 - (black[pattern[i][j]] + black[pattern[(i + dy) % n][(j + dx) % n]]) / 2)
+        blk = lambda x: np.stack(x).reshape(P, b1 - b0, Bc, Wb, Bc).transpose(1, 3, 0, 2, 4).reshape(-1, P, Bc * Bc)
+        # varianza dentro ogni tipo di coppia, poi media: un gradiente sposta la media delle differenze in modo diverso
+        # per ogni direzione (dx = +1, 0, -1) e mescolarle gonfierebbe la varianza. Senza distorsione per gruppo, poi
+        # *(N-1)/N come la varianza su N campioni di 1.0.x: con una coppia per cella (Bayer) e' esattamente quella
+        N = P * Bc * Bc
+        dvars.append(blk(D).var(2, ddof=1).mean(1) * ((N - 1) / N) / 2); ms.append(blk(L).mean((1, 2)))
+    if not dvars:
+        raise ValueError("immagine troppo piccola per stimare il rumore")
+    dvar, m = np.concatenate(dvars), np.concatenate(ms)
+    gain, read, diag = _fit_levels(dvar, m, P * (Bc * Bc - 1) + 1)
+    diag.update(stimatore="coppie_stesso_colore", coppie_per_cella=P, celle_per_blocco=Bc)
+    return gain, read, diag
+
+
+def _fit_levels(dvar, m, N):
+    """Retta sigma^2 = g*S + r sulle varianze dei blocchi piatti (5o percentile per fascia di livello).
+    N - 1: gradi di liberta' della varianza di un blocco (correzione del percentile basso)."""
     hi = np.percentile(m, 99.5)
     edges = np.unique(np.concatenate([np.linspace(-20, 60, 5), np.geomspace(60, max(hi, 120), 16)]))
-    corr = 1 - 1.645 * np.sqrt(2 / (B * B - 1))
+    corr = 1 - 1.645 * np.sqrt(2 / (N - 1))
     xs, ys = [], []
     for lo, up in zip(edges[:-1], edges[1:]):
         s = (m >= lo) & (m < up)
@@ -545,18 +674,42 @@ def fit_noise(vis, pattern, desc, black):
                                "sigma_misurata": [round(float(np.sqrt(y)), 2) for y in ys]}
 
 
+def fit_noise_g1g2(vis, pattern, desc, black):
+    """Stima di rawarch 1.0.x, solo Bayer: differenze G1-G2 nella cella 2x2 (per confronto con fit_noise)."""
+    h, w = vis.shape[0] // 2 * 2, vis.shape[1] // 2 * 2
+    v = vis[:h, :w].astype(np.float64)
+    gpos = [(i, j) for i in range(2) for j in range(2) if chr(desc[pattern[i][j]]) == "G"]
+    if len(gpos) != 2:
+        raise ValueError("schema CFA senza due verdi: modalita' lossy non supportata")
+    (a, b), (c, d) = gpos
+    g1, g2 = v[a::2, b::2], v[c::2, d::2]
+    bg = (black[pattern[a][b]] + black[pattern[c][d]]) / 2
+    B = 8
+    H, W = (g1.shape[0] // B) * B, (g1.shape[1] // B) * B
+    blk = lambda x: x[:H, :W].reshape(H // B, B, W // B, B).transpose(0, 2, 1, 3).reshape(-1, B * B)
+    dvar = blk(g1 - g2).var(1) / 2
+    m = blk((g1 + g2) / 2 - bg).mean(1)
+    return _fit_levels(dvar, m, B * B)
+
+
 CHUNK = 256   # righe elaborate per volta: limita la RAM sui file molto grandi
 
 
 def black_map(shape, top, left, pattern, black, r0=0, r1=None):
+    """Livello del nero di ogni pixel: fase ((y - top) mod n, (x - left) mod n) rispetto all'origine visibile."""
+    n = len(pattern)
     r1 = shape[0] if r1 is None else r1
-    yy = (np.arange(r0, r1) - top) % 2
-    xx = (np.arange(shape[1]) - left) % 2
+    yy = (np.arange(r0, r1) - top) % n
+    xx = (np.arange(shape[1]) - left) % n
     pat = np.array(pattern)[yy[:, None], xx[None, :]]
     return np.array(black, dtype=np.float64)[pat]
 
 
+# Trasformazioni lossy. "offset_v1" (rawarch 1.0.x, formato 1): T = (2/g)*sqrt(g*(S+o) + r); l'offset o entra anche
+# nel modello di rumore e vicino al nero il passo diventa molto piu' grande di k*sigma. "anscombe_c1" (formato 2):
+# radice per S >= 0, retta con lo stesso valore e la stessa pendenza in S = 0 sotto il nero; passo = k*sigma ovunque.
 def lossy_forward(raw, top, left, pattern, black, white, g, r, k):
+    """Trasformazione offset_v1 (rawarch 1.0.x): resta invariata per decodificare gli archivi di formato 1."""
     o = max(200.0, 6 * np.sqrt(r))
     q = np.empty(raw.shape, dtype=np.int32)
     for r0 in range(0, raw.shape[0], CHUNK):
@@ -587,14 +740,87 @@ def lossy_inverse(idx, top, left, pattern, black, white, p):
     return out
 
 
+def anscombe_c1(S, g, r):
+    """T(S) = (2/g)*sqrt(g*S + r) per S >= 0, T0 + S/sqrt(r) per S < 0, con T0 = (2/g)*sqrt(r): stessi valore e
+    pendenza (1/sqrt(r)) in S = 0, dT/dS = 1/sigma(S) ovunque."""
+    T0 = (2 / g) * np.sqrt(r)
+    return np.where(S >= 0, (2 / g) * np.sqrt(g * np.maximum(S, 0) + r), T0 + S / np.sqrt(r))
+
+
+def anscombe_c1_inverse(T, g, r):
+    """S(T) = ((T*g/2)^2 - r)/g se T >= T0, altrimenti (T - T0)*sqrt(r). IEEE double, operazioni in quest'ordine."""
+    T0 = (2 / g) * np.sqrt(r)
+    return np.where(T >= T0, ((T * g / 2) ** 2 - r) / g, (T - T0) * np.sqrt(r))
+
+
+def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k):
+    """Trasformazione anscombe_c1 (vedi anscombe_c1), q = round(T/k): il passo e' k*sigma(S) a ogni livello,
+    anche al nero e sotto."""
+    q = np.empty(raw.shape, dtype=np.int32)
+    for r0 in range(0, raw.shape[0], CHUNK):
+        r1 = min(r0 + CHUNK, raw.shape[0])
+        S = raw[r0:r1].astype(np.float64) - black_map(raw.shape, top, left, pattern, black, r0, r1)
+        q[r0:r1] = np.round(anscombe_c1(S, g, r) / k)
+    sat = raw >= white
+    qmin = int(q.min())
+    qsat = int(q[~sat].max()) + 1 if (~sat).any() else int(q.max()) + 1
+    q[sat] = qsat
+    q -= qmin
+    if q.max() > 65535:
+        raise ValueError("indici di quantizzazione fuori scala")
+    return q.astype(np.uint16), {"transform": "anscombe_c1", "g": g, "r": r, "k": k, "qmin": qmin, "qsat": qsat}
+
+
+def lossy_inverse_v2(idx, top, left, pattern, black, white, p):
+    """Inversa di anscombe_c1, in IEEE double nell'ordine scritto (la verifica confronta l'impronta SHA-256):
+    T = q*k, S = anscombe_c1_inverse(T), valore = clip(round(S + b), 0, white - 1); q == qsat -> white."""
+    out = np.empty(idx.shape, dtype=np.uint16)
+    for r0 in range(0, idx.shape[0], CHUNK):
+        r1 = min(r0 + CHUNK, idx.shape[0])
+        q = idx[r0:r1].astype(np.int64) + p["qmin"]
+        T = q.astype(np.float64) * p["k"]
+        S = anscombe_c1_inverse(T, p["g"], p["r"])
+        o = np.clip(np.round(S + black_map(idx.shape, top, left, pattern, black, r0, r1)), 0, white - 1)
+        o[q == p["qsat"]] = white
+        out[r0:r1] = o
+    return out
+
+
+LOSSY_INVERSE = {"offset_v1": lossy_inverse, "anscombe_c1": lossy_inverse_v2}
+
+
+def lossy_inverse_for(p):
+    """Inversa indicata nel manifesto: senza campo transform (formato 1) e' offset_v1 con l'offset o salvato."""
+    t = p.get("transform", "offset_v1")
+    if t not in LOSSY_INVERSE:
+        raise ValueError(f"trasformazione lossy sconosciuta nell'archivio: {t}")
+    return LOSSY_INVERSE[t]
+
+
 def added_error(raw, final, top, left, pattern, black, g, r):
+    """Errore aggiunto in unita' di sigma: RMS su tutti i pixel e, per fascia di livello sopra il nero (ERROR_BANDS),
+    quota di pixel e RMS. Ritorna (rms, {fascia: {"share", "rms_sigma"}})."""
     acc, n = 0.0, 0
+    bacc, bn = np.zeros(len(ERROR_BANDS)), np.zeros(len(ERROR_BANDS), dtype=np.int64)
     for r0 in range(0, raw.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, raw.shape[0])
         a = raw[r0:r1].astype(np.float64)
-        sig = np.sqrt(g * np.clip(a - black_map(raw.shape, top, left, pattern, black, r0, r1), 0, None) + r)
-        acc += float((((final[r0:r1].astype(np.float64) - a) / sig) ** 2).sum()); n += a.size
-    return float(np.sqrt(acc / n))
+        S = a - black_map(raw.shape, top, left, pattern, black, r0, r1)
+        e2 = ((final[r0:r1].astype(np.float64) - a) / np.sqrt(g * np.clip(S, 0, None) + r)) ** 2
+        acc += float(e2.sum()); n += a.size
+        band = np.digitize(S, ERROR_BAND_EDGES).ravel()
+        bacc += np.bincount(band, weights=e2.ravel(), minlength=len(ERROR_BANDS))
+        bn += np.bincount(band, minlength=len(ERROR_BANDS))
+    bands = {name: {"share": round(float(bn[i] / n), 4),
+                    "rms_sigma": round(float(np.sqrt(bacc[i] / bn[i])), 4) if bn[i] else None}
+             for i, name in enumerate(ERROR_BANDS)}
+    return float(np.sqrt(acc / n)), bands
+
+
+def worst_band(bands):
+    """(fascia, errore) peggiore tra quelle con almeno BAND_MIN_SHARE dei pixel, o None."""
+    c = [(v["rms_sigma"], k) for k, v in bands.items() if v["rms_sigma"] is not None and v["share"] >= BAND_MIN_SHARE]
+    return (max(c)[1], max(c)[0]) if c else None
 
 
 # ------------------------------------------------------------- archive
@@ -609,7 +835,7 @@ def stage(report, name):
     report("stage", stage=name)
 
 
-def archive_one(path, outdir, mode, jobs, verify=True, codec="licmt", thumb=False, report=_noreport):
+def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport):
     import rawpy
     t0 = datetime.datetime.now()
     st = os.stat(path)
@@ -633,24 +859,23 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec="licmt", thumb=Fals
                 thumb_img = preview_image(rp)
             except Exception as e:
                 report("warning", message=f"miniatura non generata: {e}")
-    if pattern is None or np.array(pattern).shape != (2, 2) or len(set(chr(desc[p]) for row in pattern for p in row)) != 3:
-        raise ValueError("solo sensori Bayer 2x2 RGB sono supportati (niente X-Trans, Foveon, monocromatici)")
+    n = check_cfa(pattern, desc)
     if raw.ndim != 2:
         raise ValueError("raw non a singolo piano (es. pixel-shift o sRAW): non supportato")
     vis = (int(s.top_margin), int(s.left_margin), int(s.height), int(s.width))
     H0, W0 = raw.shape
-    padded = np.pad(raw, ((0, H0 & 1), (0, W0 & 1)), mode="edge") if (H0 | W0) & 1 else raw
-    software = {"rawarch": __version__, "libraw": libraw, "rawpy": rawpy.__version__, "numpy": np.__version__}
-    if codec == "licmt":                                     # stessi campi di rawarch 1.0.x
-        software.update(licmt=licmt_info()["version"], lict_bitstream=licmt_info()["bitstream"], rawarch_format=1)
+    software = {"rawarch": __version__, "libraw": libraw, "rawpy": rawpy.__version__, "numpy": np.__version__,
+                "rawarch_format": FORMAT_VERSION}
+    if codec == "licmt":
+        software.update(licmt=licmt_info()["version"], lict_bitstream=licmt_info()["bitstream"])
     else:
-        software.update(zli=zli_info()["version"], rawarch_format=2)
+        software.update(zli=zli_info()["version"])
     manifest = {
-        # formato 1 invariato per licmt (leggibile da rawarch 1.0.x); 2 per openzl (rifiutato con chiarezza dai lettori 1.0.x)
-        "format": FORMAT, "format_version": 1 if codec == "licmt" else 2, "mode": mode,
+        # sempre formato 2, anche lossless: rawarch 1.0.x lo rifiuta invece di decodificarlo male
+        "format": FORMAT, "format_version": FORMAT_VERSION, "mode": mode,
         "original": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
                      "sha256": sha256_file(path)},
-        "raw": {"shape": [H0, W0], "visible_top_left_h_w": list(vis), "cfa_pattern": pattern,
+        "raw": {"shape": [H0, W0], "visible_top_left_h_w": list(vis), "cfa_pattern": pattern, "cfa_repeat": [n, n],
                 "color_desc": "".join(chr(c) for c in desc), "black_levels": black, "white_level": white,
                 "color_matrix_xyz_to_cam": cmat, "camera_wb": wb, "flip": flip,
                 "sha256_pixels_original": sha256_array(raw)},
@@ -664,26 +889,27 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec="licmt", thumb=Fals
     try:
         with tempfile.TemporaryDirectory() as td:
             if mode == "lossless":
-                payload = padded
+                payload = raw
                 final = raw
             else:
                 stage(report, "noise")
                 vt, vl, vh, vw = vis
                 gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
-                payload, params = lossy_forward(padded, vt, vl, pattern, black, white, gain, read, MODES[mode])
-                final = lossy_inverse(payload, vt, vl, pattern, black, white, params)[:H0, :W0]
+                payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode])
+                final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params)
                 # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
-                err = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0, pattern, black, gain, read)
-                manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4))
+                err, bands = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0,
+                                         pattern, black, gain, read)
+                manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4), error_by_band=bands)
             manifest["raw"]["sha256_pixels_payload"] = sha256_array(final)
             stage(report, "encode")
-            comp, manifest["payload"] = encode_payload(payload, codec, jobs, td)
+            comp, manifest["payload"] = encode_payload(payload, codec, payload_layout(codec, n), jobs, td)
             stage(report, "write")
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
                 z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
                 z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
-                for n, b in blobs.items():
-                    z.writestr("metadata_blobs/" + n, b)
+                for name, b in blobs.items():
+                    z.writestr("metadata_blobs/" + name, b)
                 dngt = extract_dng_tags(path)
                 if dngt is not None:
                     z.writestr("dng_tags.json", json.dumps(dngt, ensure_ascii=False))
@@ -719,6 +945,9 @@ def decode_archive(path, jobs):
         man = json.loads(z.read("manifest.json"))
         if man.get("format") != FORMAT or man.get("format_version", 99) > FORMAT_VERSION:
             raise ValueError("archivio non riconosciuto o di versione piu' recente")
+        if man["format_version"] >= 2 and man["mode"] != "lossless" and "transform" not in man.get("lossy", {}):
+            raise ValueError("archivio di formato 2 senza lossy.transform: manifesto non valido")
+        inverse = lossy_inverse_for(man["lossy"]) if man["mode"] != "lossless" else None
         with tempfile.TemporaryDirectory() as td:
             payload = decode_payload(z, man["payload"], jobs, td)
         meta = json.loads(z.read("metadata.json"))
@@ -730,7 +959,7 @@ def decode_archive(path, jobs):
         raw = payload[:H0, :W0]
     else:
         vt, vl, _, _ = R["visible_top_left_h_w"]
-        raw = lossy_inverse(payload, vt, vl, R["cfa_pattern"], R["black_levels"], R["white_level"], man["lossy"])[:H0, :W0]
+        raw = inverse(payload, vt, vl, R["cfa_pattern"], R["black_levels"], R["white_level"], man["lossy"])[:H0, :W0]
     if sha256_array(raw) != R["sha256_pixels_payload"]:
         raise RuntimeError("VERIFICA FALLITA: i pixel decodificati non corrispondono all'impronta salvata")
     if man["mode"] == "lossless" and R["sha256_pixels_payload"] != R["sha256_pixels_original"]:
@@ -760,16 +989,20 @@ def write_dng(path_noext, man, meta, blobs, raw, report=_noreport):
     R = man["raw"]; vt, vl, vh, vw = R["visible_top_left_h_w"]
     img = np.ascontiguousarray(raw[vt:vt + vh, vl:vl + vw]).astype(np.uint16)
     desc, pat = R["color_desc"], R["cfa_pattern"]
-    cfa = [{"R": 0, "G": 1, "B": 2}[desc[pat[i][j]]] for i in range(2) for j in range(2)]
-    blk = [int(R["black_levels"][pat[i][j]]) for i in range(2) for j in range(2)]
+    n = len(pat)                                             # schema relativo all'origine visibile, come il DNG
+    cfa = [{"R": 0, "G": 1, "B": 2}[desc[pat[i][j]]] for i in range(n) for j in range(n)]
+    blk = [int(R["black_levels"][pat[i][j]]) for i in range(n) for j in range(n)]
+    blk_dim = [n, n]
+    if n > 2 and len(set(blk)) == 1:                         # X-Trans con nero uguale ovunque: un solo valore
+        blk, blk_dim = blk[:1], [1, 1]
     t = DNGTags()
     t.set(Tag.ImageWidth, vw); t.set(Tag.ImageLength, vh)
     t.set(Tag.TileWidth, vw); t.set(Tag.TileLength, vh)
     t.set(Tag.Orientation, {0: 1, 3: 3, 5: 8, 6: 6}.get(R["flip"], 1))
     t.set(Tag.PhotometricInterpretation, PhotometricInterpretation.Color_Filter_Array)
     t.set(Tag.SamplesPerPixel, 1); t.set(Tag.BitsPerSample, 16)
-    t.set(Tag.CFARepeatPatternDim, [2, 2]); t.set(Tag.CFAPattern, cfa)
-    t.set(Tag.BlackLevelRepeatDim, [2, 2]); t.set(Tag.BlackLevel, blk)
+    t.set(Tag.CFARepeatPatternDim, [n, n]); t.set(Tag.CFAPattern, cfa)
+    t.set(Tag.BlackLevelRepeatDim, blk_dim); t.set(Tag.BlackLevel, blk)
     t.set(Tag.WhiteLevel, int(R["white_level"]))
     cm = np.array(R["color_matrix_xyz_to_cam"]).flatten()
     if np.abs(cm).sum() > 0:
@@ -978,9 +1211,12 @@ def cmd_archive(args, rep):
                 report("warning", message=f"originale non spostato nel cestino: {e}")
         tot_in += si; tot_out += so; ok += 1
         thumb = out + ".jpg" if args.thumbs and os.path.exists(out + ".jpg") else None
+        worst = worst_band(read_manifest(out)["lossy"]["error_by_band"]) if err is not None else None
         rep.event("done", i=i, path=f, out=out, in_bytes=si, out_bytes=so, seconds=round(dt, 1),
-                  added_error_sigma=err, thumbnail=thumb, trashed=trashed)
+                  added_error_sigma=err, worst_band=worst and {"band": worst[0], "rms_sigma": worst[1]},
+                  thumbnail=thumb, trashed=trashed)
         extra = f", errore aggiunto {err:.3f}σ" if err is not None else ""
+        extra += f" (fascia peggiore {worst[0]} DN: {worst[1]:.3f}σ)" if worst else ""
         extra += ", originale nel cestino" if trashed else ""
         rep.text(f"OK  {f} -> {out}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}")
     if tot_in:
@@ -1072,8 +1308,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("archive"); a.add_argument("inputs", nargs="+"); a.add_argument("-o", "--out", required=True)
     a.add_argument("--mode", choices=list(MODES), default="lossless")
-    a.add_argument("--codec", choices=CODECS, default="licmt",
-                   help="licmt: compressione massima, lento (predefinito); openzl: veloce, richiede zli")
+    a.add_argument("--codec", choices=CODECS, default=CODECS[0],
+                   help="openzl: veloce, richiede zli (predefinito); licmt: compressione massima, lento, sperimentale")
     a.add_argument("--no-verify", action="store_true", help="salta la verifica (SCONSIGLIATO)")
     a.add_argument("--thumbs", action="store_true", help="scrive accanto a ogni archivio una miniatura NOME.rawa.jpg")
     a.add_argument("--delete-originals", action="store_true",

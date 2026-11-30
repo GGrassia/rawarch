@@ -5,7 +5,10 @@ End-to-end test for rawarch. Needs licmt (../licmt, ../dist/<os>, PATH or RAWARC
 
 Builds small synthetic DNGs with realistic sensor noise, then:
   - for each codec and mode: archive -> verify -> restore -> check the restored DNG against the source;
-  - OpenZL payload transform: exact round trip on arbitrary 16-bit data;
+  - OpenZL payload transform (2x2 and 6x6 phase planes): exact round trip on arbitrary 16-bit data;
+  - lossy transform anscombe_c1: continuity at black, monotonicity, error within one step, saturation;
+  - dark (astro-like) scene: added error per level band within the limits, both codecs;
+  - X-Trans (6x6) DNG: lossless round trip, noise model, lossy limits, restored CFA pattern; CFA check;
   - thumbnail sidecar (.rawa.jpg) with date and archive reference;
   - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel.
 Runs in about a minute.
@@ -27,15 +30,29 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f"  {detail}" if detail else ""), flush=True)
 
 
-def synthetic_dng(path_noext, h=512, w=768, gain=0.5, read=9.0, black=512, white=16383, seed=7):
+BAYER = [[0, 1], [1, 2]]
+XTRANS = [[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1],      # 0 R, 1 G, 2 B (a Fujifilm X-Trans cell)
+          [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]
+
+
+def synthetic_dng(path_noext, h=512, w=768, gain=0.5, read=9.0, black=512, white=16383, seed=7, pattern=BAYER, dark=False):
+    """dark: most pixels within 10 sigma of black (astro-like), a bright gradient on the right quarter for the noise fit."""
     from rawarch_vendor.pidng.core import RAW2DNG, DNGTags, Tag
     from rawarch_vendor.pidng.defs import PhotometricInterpretation, CalibrationIlluminant
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:h, 0:w]
-    scene = 300 + 9000 * (xx / w) * (0.5 + 0.5 * np.sin(yy / 23.0) ** 2)      # gradients and texture
-    scene[100:180, 200:330] = 15500                                             # near-saturated block
-    scene[300:420, 500:700] = 40                                                # deep shadow
-    cfa = np.where((yy % 2 == 0) & (xx % 2 == 0), 0.55, np.where((yy % 2 == 1) & (xx % 2 == 1), 0.7, 1.0))
+    if dark:
+        scene = 30 * (xx / w) * (0.5 + 0.5 * np.sin(yy / 23.0) ** 2)            # 0..~40 DN above black
+        scene[h // 4:h // 2, w // 8:w // 3] = 0                                 # sky background: signal exactly 0
+        scene[h // 3:h // 3 + 3, w // 2:w // 2 + 3] = 3000                      # a few stars
+        for s, level in enumerate((150, 600, 2500, 9000)):                     # flat bright stripes: noise fit
+            scene[s * h // 4:(s + 1) * h // 4, 3 * w // 4:] = level
+    else:
+        scene = 300 + 9000 * (xx / w) * (0.5 + 0.5 * np.sin(yy / 23.0) ** 2)  # gradients and texture
+        scene[100:180, 200:330] = 15500                                         # near-saturated block
+        scene[300:420, 500:700] = 40                                            # deep shadow
+    n = len(pattern)
+    cfa = np.array([0.55, 1.0, 0.7])[np.array(pattern)[yy % n, xx % n]]
     sig = scene * cfa
     noisy = sig + rng.normal(0, 1, sig.shape) * np.sqrt(gain * sig + read ** 2)
     raw = np.clip(np.round(noisy + black), 0, white)
@@ -45,7 +62,7 @@ def synthetic_dng(path_noext, h=512, w=768, gain=0.5, read=9.0, black=512, white
     t.set(Tag.ImageWidth, w); t.set(Tag.ImageLength, h); t.set(Tag.TileWidth, w); t.set(Tag.TileLength, h)
     t.set(Tag.PhotometricInterpretation, PhotometricInterpretation.Color_Filter_Array)
     t.set(Tag.SamplesPerPixel, 1); t.set(Tag.BitsPerSample, 16)
-    t.set(Tag.CFARepeatPatternDim, [2, 2]); t.set(Tag.CFAPattern, [0, 1, 1, 2])
+    t.set(Tag.CFARepeatPatternDim, [n, n]); t.set(Tag.CFAPattern, [c for row in pattern for c in row])
     t.set(Tag.BlackLevel, [black]); t.set(Tag.WhiteLevel, white)
     t.set(Tag.ColorMatrix1, [[8000, 10000], [-2000, 10000], [-800, 10000], [-4000, 10000], [12000, 10000],
                              [2000, 10000], [-500, 10000], [1500, 10000], [6000, 10000]])
@@ -104,10 +121,15 @@ def test_codecs(td, src, codecs):
                 be = be and be.value
             ok &= be is not None and tuple(be) == (35, 100)                        # DNG tag passthrough
             P = man["payload"]
+            ok &= man["format_version"] == 2 and man["raw"]["cfa_repeat"] == [2, 2] and P["layout"] == "bayer2x2"
+            ok &= P["shape"] == list(orig.shape)
+            if mode != "lossless":
+                L = man["lossy"]
+                ok &= L["transform"] == "anscombe_c1" and "o" not in L and set(L["error_by_band"]) == set(rawarch.ERROR_BANDS)
             if codec == "licmt":
-                ok &= man["format_version"] == 1 and P["codec"] == "licmt" and P["codec_version"] and P["lict_bitstream"] == 1
+                ok &= P["codec"] == "licmt" and P["codec_version"] and P["lict_bitstream"] == 1
             else:
-                ok &= man["format_version"] == 2 and P["codec"] == "openzl" and P["codec_version"] \
+                ok &= P["codec"] == "openzl" and P["codec_version"] \
                     and isinstance(P["openzl_format_version"], int) and P["level"] == rawarch.OPENZL_LEVEL
             ok &= not os.path.exists(os.path.join(outdir, "SYNTH_0001.partial.dng"))
             check(f"{codec:6s} {mode:8s} {si/1e6:.2f} -> {so/1e6:.2f} MB", ok, detail)
@@ -122,7 +144,129 @@ def test_transform():
             z = rawarch.zl_forward(a)
             ok &= z.dtype == np.uint16 and z.size == a.size
             ok &= bool(np.array_equal(rawarch.zl_inverse(z.reshape(2 * shape[0], shape[1] // 2), shape), a))
-    check("openzl transform round trip (random, extremes, wraparound)", ok)
+    for shape in ((6, 6), (12, 18), (36, 60)):                       # 36 phase planes (X-Trans)
+        for a in (rng.integers(0, 65536, shape, dtype=np.uint16), np.full(shape, 65535, np.uint16)):
+            z = rawarch.zl_forward(a, 6)
+            ok &= bool(np.array_equal(rawarch.zl_inverse(z.reshape(6 * shape[0], shape[1] // 6), shape, 6), a))
+    check("openzl transform round trip (random, extremes, wraparound; 2x2 and 6x6)", ok)
+
+
+# noise models measured on real files (spec): NEF D3S ISO 3200, Sony ARW low ISO, Canon CR3 ISO 4000
+NOISE_MODELS = ((0.733, 2.45), (0.357, 1.0), (11.0, 360.0))
+
+
+def test_lossy_transform():
+    ok_c, ok_m, ok_r, ok_s = True, True, True, True
+    for g, r in NOISE_MODELS:
+        T0 = (2 / g) * np.sqrt(r)
+        # continuity at S = 0: same value, same slope 1/sqrt(r) on both sides
+        e = 1e-6 * np.sqrt(r)
+        left = (rawarch.anscombe_c1(np.array(0.0), g, r) - rawarch.anscombe_c1(np.array(-e), g, r)) / e
+        right = (rawarch.anscombe_c1(np.array(e), g, r) - rawarch.anscombe_c1(np.array(0.0), g, r)) / e
+        ok_c &= bool(rawarch.anscombe_c1(np.array(0.0), g, r) == T0)
+        ok_c &= abs(left * np.sqrt(r) - 1) < 1e-5 and abs(right * np.sqrt(r) - 1) < 1e-5
+        ok_c &= bool(rawarch.anscombe_c1_inverse(np.array(T0), g, r) == 0.0)
+        # strictly monotonic, forward and inverse
+        S = np.arange(-4000, 20000, 0.25)
+        T = rawarch.anscombe_c1(S, g, r)
+        ok_m &= bool(np.all(np.diff(T) > 0)) and bool(np.all(np.diff(rawarch.anscombe_c1_inverse(T, g, r)) > 0))
+        # inverse(forward(S)) within one step k*sigma(S) (+0.5 DN for rounding to integers), saturation exact
+        for k in (0.25, 0.5):
+            black, white = 600, 16383
+            raw = np.arange(0, white + 1, dtype=np.uint16)[None, :]
+            idx, p = rawarch.lossy_forward_v2(raw, 0, 0, [[0]], [black], white, g, r, k)
+            dec = rawarch.lossy_inverse_v2(idx, 0, 0, [[0]], [black], white, p).astype(np.float64)
+            S = raw.astype(np.float64) - black
+            step = k * np.sqrt(g * np.clip(S, 0, None) + r)
+            sat = raw >= white
+            ok_r &= bool(np.all(np.abs(dec - raw)[~sat] <= step[~sat] + 0.5))
+            ok_s &= bool(np.all(dec[sat] == white)) and bool(np.all(dec[~sat] < white))
+    check("anscombe_c1: value and slope continuous at S = 0", ok_c)
+    check("anscombe_c1: forward and inverse strictly monotonic", ok_m)
+    check("anscombe_c1: inverse(forward(S)) within one step", ok_r)
+    check("anscombe_c1: saturated pixels decode to exactly white", ok_s)
+
+
+def band_errors(orig, back, black, g, r):
+    """Independent of rawarch: RMS added error in sigma per level band above black, and pixel share."""
+    a = orig.astype(np.float64); S = a - black
+    e2 = ((back.astype(np.float64) - a) / np.sqrt(g * np.clip(S, 0, None) + r)) ** 2
+    out = {}
+    for name, lo, hi in (("<=0", -np.inf, 0), ("1-9", 1, 9), ("10-99", 10, 99), ("100-999", 100, 999), ("1000+", 1000, np.inf)):
+        m = (S >= lo) & (S <= hi)
+        out[name] = (m.mean(), float(np.sqrt(e2[m].mean())) if m.any() else 0.0)
+    return out
+
+
+LIMITS = {"q025": 0.11, "q050": 0.20}
+
+
+def test_dark_scene(td, codecs):
+    """Astro-like scene: most pixels within 10 sigma of black. Every band with >= 0.5 % of the pixels must stay
+    within the limit (the 1.0.x offset transform gave up to ~1.3 sigma here)."""
+    src, _ = synthetic_dng(os.path.join(td, "DARK_0001"), h=1024, w=1536, dark=True, seed=11)
+    orig = raw_visible(src)
+    for codec in codecs:
+        for mode in ("q025", "q050"):
+            out, *_ = rawarch.archive_one(src, os.path.join(td, f"dark_{codec}_{mode}"), mode, 2, True, codec)
+            man = rawarch.read_manifest(out)
+            dng, _ = rawarch.restore_one(out, os.path.join(td, f"dark_dng_{codec}_{mode}"), 2)
+            back = raw_visible(dng)
+            L = man["lossy"]
+            bands = band_errors(orig, back, 512, L["g"], L["r"])
+            dark_share = float(((orig.astype(np.float64) - 512) < 10 * 9).mean())
+            ok = dark_share > 0.5
+            ok &= all(e <= LIMITS[mode] for share, e in bands.values() if share >= 0.005)
+            ok &= all(abs(L["error_by_band"][k]["rms_sigma"] - bands[k][1]) < 1e-3 for k in bands if bands[k][0] > 0)
+            ok &= bool(np.array_equal(back == 16383, orig == 16383))
+            detail = f"{100 * dark_share:.0f}% within 10 sigma; " + ", ".join(f"{k}: {e:.3f} ({100 * s:.1f}%)" for k, (s, e) in bands.items())
+            check(f"dark scene {codec:6s} {mode}", ok, detail)
+
+
+def test_xtrans(td, codecs):
+    """Synthetic X-Trans DNG (sizes not multiples of 6; dark scene, so the noise fit reaches black): lossless round
+    trip, noise model, lossy band limits, restored DNG with the same 6x6 pattern."""
+    import rawpy, tifffile
+    src, _ = synthetic_dng(os.path.join(td, "XT_0001"), h=1024, w=1540, pattern=XTRANS, dark=True, seed=12)
+    with rawpy.imread(src) as rp:
+        orig, pat0 = rp.raw_image_visible.copy(), rp.raw_pattern.copy()
+    for codec in codecs:
+        for mode in ("lossless", "q050"):
+            out, si, so, dt, err = rawarch.archive_one(src, os.path.join(td, f"xt_{codec}_{mode}"), mode, 2, True, codec)
+            man = rawarch.read_manifest(out)
+            dng, _ = rawarch.restore_one(out, os.path.join(td, f"xt_dng_{codec}_{mode}"), 2)
+            with rawpy.imread(dng) as rp:
+                back, pat = rp.raw_image_visible.copy(), rp.raw_pattern.copy()
+            with tifffile.TiffFile(dng) as tf:
+                tags = tf.pages[0].tags
+                dims = tuple(tags["CFARepeatPatternDim"].value); bl = tags["BlackLevelRepeatDim"].value
+            P = man["payload"]
+            ok = man["raw"]["cfa_repeat"] == [6, 6] and np.array_equal(pat, pat0) and dims == (6, 6) and tuple(bl) == (1, 1)
+            ok &= P["layout"] == ("phase6x6" if codec == "openzl" else "bayer2x2")
+            if mode == "lossless":
+                ok &= bool(np.array_equal(back, orig))
+                detail = "pixels identical" if np.array_equal(back, orig) else "PIXELS DIFFER"
+            else:
+                L = man["lossy"]
+                bands = band_errors(orig, back, 512, L["g"], L["r"])
+                ok &= all(e <= LIMITS[mode] for share, e in bands.values() if share >= 0.005)
+                ok &= abs(L["g"] / 0.5 - 1) < 0.1 and abs(L["r"] / 81 - 1) < 0.1      # true model: g 0.5, r 81
+                detail = f"g {L['g']:.3f} r {L['r']:.1f}, worst band {max(e for s, e in bands.values() if s >= 0.005):.3f} sigma"
+            check(f"x-trans {codec:6s} {mode:8s} {si/1e6:.2f} -> {so/1e6:.2f} MB", ok, detail)
+
+
+def test_cfa_rejected(td):
+    """Anything but 2x2 / 6x6 RGB is refused with a clear message."""
+    ok = True
+    for pattern, desc, accepted in (([[0, 1], [3, 2]], b"RGBG", True), (XTRANS, b"RGBG", True),
+                                    ([[0, 1, 2], [1, 2, 0], [2, 0, 1]], b"RGBG", False), ([[0, 1], [3, 2]], b"RGBE", False),
+                                    ([[1, 1], [1, 1]], b"RGBG", False), (None, b"RGBG", False)):
+        try:
+            rawarch.check_cfa(pattern, list(desc)); refused = False
+        except ValueError as e:
+            refused = "non supportato" in str(e)
+        ok &= refused != accepted
+    check("CFA check: Bayer and X-Trans accepted; 3x3, RGBE, monochrome, none refused", ok)
 
 
 def test_thumbnail(td, src, codec):
@@ -225,7 +369,11 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         src, _ = synthetic_dng(os.path.join(td, "SYNTH_0001"))
         test_transform()
+        test_lossy_transform()
+        test_cfa_rejected(td)
         test_codecs(td, src, codecs)
+        test_dark_scene(td, codecs)
+        test_xtrans(td, codecs)
         if codecs:
             test_thumbnail(td, src, codecs[-1])
             test_cli(td, src, codecs[-1])

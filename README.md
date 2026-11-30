@@ -1,6 +1,6 @@
 # rawarch — archiviazione compatta di file RAW
 
-`rawarch` comprime file RAW (testato su Canon CR3 e Sony ARW) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee, ecc.
+`rawarch` comprime file RAW (testato su Canon CR3, Sony ARW, Nikon NEF, DNG DJI e Fujifilm RAF X-Trans) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee, ecc.
 
 Si usa da riga di comando (`rawarch.py`) oppure con l'interfaccia grafica (`rawarch_gui.py`, §3.1).
 
@@ -8,7 +8,7 @@ Ci sono due compressori (`--codec`), da scegliere in base al tempo a disposizion
 
 | Codec | Velocità | Compressione | Programma necessario |
 |---|---|---|---|
-| `openzl` | **pochi secondi** per foto | buona | `zli` (OpenZL, Meta) |
+| `openzl` (predefinito) | **pochi secondi** per foto | buona | `zli` (OpenZL, Meta) |
 | `licmt` | **minuti** per foto (lavori notturni) | massima; sperimentale | `licmt` (progetto affiancato) |
 
 e tre modalità (`--mode`), utilizzabili con entrambi:
@@ -32,6 +32,9 @@ Misure sui file di prova (anteprime incorporate rimosse, metadati conservati):
 | Sony ARW (33 MP, ISO basso) | 44,4 MB | 27,8 MB (−37%) | — | 33,4 MB (−25%) | 24,4 MB (−45%) | 19,7 MB (−56%) |
 | Canon R5 CR3 (45 MP, ISO 4000) | 58,1 MB | ~50,4 MB (−13%) | **17,2 MB (−70%)** | 54,2 MB (−7%) | 27,6 MB (−52%) | 22,4 MB (−62%) |
 | DJI DNG | 121,2 MB | — | — | 112,9 MB (−7%) | — | — |
+
+Le colonne `q025`/`q050` di CR3 e ARW sono state misurate con la trasformazione delle versioni 1.0.x: dalla 1.1.0
+(ombre corrette, §6.5) i file `q` sono più grandi; le misure nuove su NEF e RAF sono nel CHANGELOG.
 
 Tempi con 8 core, verifica inclusa: openzl circa 6 s per foto (22 s il DNG DJI da 121 MB, misure su Windows); licmt 92 s per l'ARW (Linux; vedi §5).
 
@@ -108,10 +111,12 @@ python3 rawarch.py archive /foto/2026-06-14_matrimonio -o /archivio/2026-06-14 -
 python3 rawarch.py archive /foto/panoramica_via_lattea -o /archivio/pano --mode q025
 ```
 
-Il codec predefinito della riga di comando è `licmt` (come nelle versioni 1.0.x); l'interfaccia grafica propone
-`openzl`.
+Il codec predefinito è `openzl` (dalla 1.1.0; nelle versioni 1.0.x era `licmt`, l'unico disponibile). Per la
+compressione massima: `--codec licmt`.
 
-Per ogni file stampa dimensione prima e dopo, tempo e, nelle modalità `q`, l'errore aggiunto in unità di σ. Ogni archivio viene **decompresso e verificato automaticamente** prima di essere scritto con il nome definitivo: un file `.rawa` presente è un file già verificato. In caso di errore resta solo un `.rawa.partial`, da cancellare.
+Per ogni file stampa dimensione prima e dopo, tempo e, nelle modalità `q`, l'errore aggiunto in unità di σ: la media
+e, accanto, la fascia di luminosità peggiore (es. `errore aggiunto 0.144σ (fascia peggiore 1-9 DN: 0.152σ)`; contano
+solo le fasce con almeno lo 0,5% dei pixel). Il dettaglio per fascia è nel manifesto (`lossy.error_by_band`). Ogni archivio viene **decompresso e verificato automaticamente** prima di essere scritto con il nome definitivo: un file `.rawa` presente è un file già verificato. In caso di errore resta solo un `.rawa.partial`, da cancellare.
 
 - `--thumbs`: accanto a ogni archivio scrive `NOME.rawa.jpg` (1024 px, ruotata, con data di scatto, fotocamera e
   riferimento all'archivio negli EXIF). Permette di sfogliare l'archivio con qualunque programma di foto senza
@@ -169,9 +174,9 @@ nomi in conflitto), 3 annullato.
 |---|---|
 | `manifest.json` | modalità, impronta SHA-256 del file originale, impronta SHA-256 dei pixel, geometria del sensore, livelli di nero e bianco, matrice colore, bilanciamento del bianco, parametri di rumore, versioni del software |
 | `metadata.json` | tutti i metadati leggibili dell'originale (EXIF, GPS, maker notes), in JSON |
-| `metadata_blobs/` | per i CR3, i blocchi di metadati originali copiati byte per byte (CMT1-4) |
+| `metadata_blobs/` | i blocchi di metadati originali copiati byte per byte: per i CR3 CMT1-4; per i RAF Fujifilm l'intestazione del file, il blocco di intestazione CFA e l'EXIF del JPEG incorporato |
 | `dng_tags.json` | solo se l'originale è un DNG (es. DJI): profilo colore, esposizione di base, profilo di rumore e correzioni dell'obiettivo originali, reinseriti nel DNG ripristinato |
-| `raw.lict` oppure `raw.zl` | i pixel compressi con `licmt` (archivi formato 1) oppure con OpenZL (formato 2) |
+| `raw.lict` oppure `raw.zl` | i pixel compressi con `licmt` oppure con OpenZL |
 | `LEGGIMI_rawarch.md` | questo documento, così ogni archivio si autodescrive |
 
 Il manifesto registra il codec usato e la sua versione. Il formato completo è descritto in `docs/ARCHIVE_FORMAT.md`.
@@ -239,7 +244,8 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 
 ### 6.4 Metadati
 
-- **Nell'archivio** ci sono tutti: in `metadata.json`, e per i CR3 anche i blocchi originali byte per byte.
+- **Nell'archivio** ci sono tutti: in `metadata.json`, e per CR3 e RAF anche i blocchi originali byte per byte. Nei RAF
+  Fujifilm gli EXIF vengono letti dal JPEG incorporato; le maker notes Fujifilm restano nel blocco `EXIF.tiff`.
 - **Dentro il DNG**, tutti i metadati originali sono incorporati nel campo `DNGPrivateData`, ma i programmi ne leggono solo una parte.
 - **Visibili in Lightroom** sono solo: fotocamera, numero di serie, data e ora di scatto, tempo, diaframma, ISO, focale, obiettivo, autore e copyright. **Il GPS non viene scritto in forma leggibile nel DNG** (resta in `metadata.json`).
 
@@ -247,6 +253,13 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 
 - Sono **irreversibili**. L'archivio indica sempre la modalità usata (`info`), e lo stesso vale per il campo ImageDescription del DNG.
 - Nelle modalità `q`, anche i pixel fuori dall'immagine (bordi mascherati, padding dei Sony) vengono quantizzati e possono cambiare: non sono immagine e non finiscono nel DNG ripristinato. L'errore aggiunto riportato si riferisce solo all'area visibile.
+- **Ombre profonde negli archivi creati prima della 1.1.0.** Fino alla 1.0.2 la trasformazione usava un offset che
+  entrava anche nel modello di rumore: vicino al nero il passo era molto più grande del previsto. Misurato su un Nikon
+  D3S a ISO 3200 in `q050`: 1,28σ al nero o sotto e 0,74σ tra 1 e 9 DN sopra il nero, invece di circa 0,15σ; l'errore
+  medio riportato (0,52σ su quel file) lo nascondeva solo in parte. Le scene scure (astrofotografia, notturni) sono le
+  più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia) e i
+  file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come
+  prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
 - Il modello di rumore viene stimato automaticamente su ogni file. Se la stima fallisce (immagini senza zone uniformi, file anomali), quel file dà errore: archivialo in `lossless`.
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.
@@ -254,11 +267,15 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 
 ### 6.6 File non supportati, o supportati in parte
 
-- **Non supportati** (danno errore): Fujifilm X-Trans, Sigma Foveon, sensori monocromatici, Sony pixel-shift (ARQ), Canon sRAW/mRAW.
+- **Non supportati** (danno errore): Sigma Foveon, sensori monocromatici, CFA a 4 colori, Fujifilm SuperCCD/EXR, Sony pixel-shift (ARQ), Canon sRAW/mRAW.
+- **Fujifilm X-Trans** (dalla 1.1.0): supportato in tutte le modalità. Testato su un solo file (16 MP, RAF non
+  compresso). Da verificare: i RAF **compressi** dei modelli più recenti (LibRaw li legge, ma qui non sono stati
+  provati) e i **colori in Lightroom** del DNG X-Trans ripristinato: prova qualche file prima di cancellare gli
+  originali.
 - **Canon Dual Pixel RAW**: viene archiviata **solo l'immagine principale**. Il secondo sotto-fotogramma, usato per il micro-aggiustamento della messa a fuoco, va perso.
 - **Canon C-RAW e Sony "compressed" (con perdita)**: funzionano. Vengono archiviati i valori già decodificati.
 - Fotocamere uscite dopo la versione di LibRaw installata: aggiorna `rawpy`.
-- **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
+- **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI, Nikon D3S e D4, Fujifilm X-Trans 16 MP). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
 
 ### 6.7 Integrità e backup
 
@@ -288,10 +305,11 @@ procedura con la stessa fotocamera, e svuota il Cestino solo dopo il passo 5.
 
 ## 8. Come funziona
 
-1. **Lettura.** LibRaw (tramite `rawpy`) decodifica il mosaico Bayer completo; i metadati vengono letti direttamente dal file.
-2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando i due pixel verdi di ogni quadrato 2×2 nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso.
+1. **Lettura.** LibRaw (tramite `rawpy`) decodifica il mosaico completo (Bayer 2×2 o X-Trans 6×6); i metadati vengono letti direttamente dal file.
+2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde.
 3. **Compressione (`licmt`).** Il mosaico viene diviso in riquadri da 512×512, ciascuno compresso in modo indipendente su un core diverso. In ogni riquadro, separazione nei quattro piani colore, previsione di ogni pixel tramite una decina di predittori combinati (minimi quadrati adattivi), modelli di probabilità contestuali e codifica aritmetica.
-   **Compressione (`openzl`).** I quattro piani colore vengono messi uno sotto l'altro; ogni riga viene sostituita dalla differenza con la riga precedente, e le differenze vengono codificate in zigzag (numeri piccoli, positivi o negativi, diventano numeri piccoli). Tutto è esattamente invertibile. Il risultato passa a OpenZL al livello massimo (22), con il profilo per numeri a 16 bit.
+   Per X-Trans licmt usa la stessa modalità a 2×2: misurata, è la più efficace anche su quel mosaico.
+   **Compressione (`openzl`).** I piani di fase del mosaico (4 per il Bayer, 36 per X-Trans) vengono messi uno sotto l'altro; ogni riga viene sostituita dalla differenza con la riga precedente, e le differenze vengono codificate in zigzag (numeri piccoli, positivi o negativi, diventano numeri piccoli). Tutto è esattamente invertibile. Il risultato passa a OpenZL al livello massimo (22), con il profilo per numeri a 16 bit.
 4. **Verifica.** Decompressione completa e confronto dell'impronta SHA-256 dei pixel.
 5. **Ripristino.** Decompressione, verifica dell'impronta, scrittura di un DNG 1.4 con la geometria e i parametri colore della fotocamera.
 
@@ -304,4 +322,6 @@ Perché non si può comprimere di più in lossless: la maggior parte dei bit di 
 - Il formato è volutamente semplice: ZIP, JSON e un flusso compresso (documentato in `licmt.c`, oppure un frame OpenZL; la trasformazione è descritta in `docs/ARCHIVE_FORMAT.md`).
 - Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (pidng è incluso). `rawpy` serve solo per archiviare.
 - Conserva le cartelle `rawarch` e `licmt` (sorgenti inclusi) e il programma `zli` usato insieme agli archivi, oppure annota le versioni usate: ogni archivio le registra nel manifesto. `licmt.c` è C standard, tra i linguaggi con più probabilità di essere ancora compilabili fra 10-20 anni. OpenZL è un progetto open source di Meta (licenza BSD): conserva anche i sorgenti della versione usata (tag `v0.3.0`).
-- Il campo `format_version` nel manifesto permette di riconoscere future versioni del formato (1 = licmt, 2 = OpenZL).
+- Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo
+  licmt, trasformazione lossy `offset_v1`), 2 = rawarch ≥ 1.1.0 (codec, disposizione dei pixel e trasformazione lossy
+  `anscombe_c1` registrati nel manifesto). rawarch 1.1.0 legge entrambi; le versioni 1.0.x rifiutano il formato 2.
