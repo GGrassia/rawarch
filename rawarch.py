@@ -15,7 +15,7 @@ import numpy as np
 
 FORMAT = "rawarch"
 FORMAT_VERSION = 1
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
 RAW_EXT = {".cr3", ".cr2", ".arw", ".nef", ".raf", ".orf", ".rw2", ".pef", ".dng", ".srw"}
@@ -448,7 +448,8 @@ def archive_one(path, outdir, mode, jobs, verify=True):
             payload, params = lossy_forward(padded, vt, vl, pattern, black, white, gain, read, MODES[mode])
             maxval = max(int(payload.max()), 255)
             final = lossy_inverse(payload, vt, vl, pattern, black, white, params)[:H0, :W0]
-            err = added_error(raw, final, vt, vl, pattern, black, gain, read)
+            # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
+            err = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0, pattern, black, gain, read)
             manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4))
         manifest["raw"]["sha256_pixels_payload"] = sha256_array(final)
         write_pgm(pgm, payload, maxval)

@@ -171,6 +171,7 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 ### 6.5 Modalità con perdita (`q025`, `q050`)
 
 - Sono **irreversibili**. L'archivio indica sempre la modalità usata (`info`), e lo stesso vale per il campo ImageDescription del DNG.
+- Nelle modalità `q`, anche i pixel fuori dall'immagine (bordi mascherati, padding dei Sony) vengono quantizzati e possono cambiare: non sono immagine e non finiscono nel DNG ripristinato. L'errore aggiunto riportato si riferisce solo all'area visibile.
 - Il modello di rumore viene stimato automaticamente su ogni file. Se la stima fallisce (immagini senza zone uniformi, file anomali), quel file dà errore: archivialo in `lossless`.
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.

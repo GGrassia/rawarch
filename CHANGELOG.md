@@ -4,6 +4,11 @@ Versions follow semantic versioning for the *tool*. The *archive format* has its
 (`format_version` in each archive's manifest, currently 1). Readers must keep supporting every format version
 for which archives exist.
 
+## 1.0.1 — 2026-11-30
+- Fix: the "added error" reported in lossy modes is now measured on the visible image area only. Before, it also
+  included masked borders and padding (e.g. ~3.75 M zero-valued padding pixels in Sony ARW files), which produced
+  absurd values such as 98σ. Compressed data and archive format are unchanged.
+
 ## 1.0.0 — 2026-11-30
 First versioned release. Archive format **1**. Requires licmt with bitstream **LICT 1**.
 - Modes: `lossless`, `q025`, `q050` (noise-proportional quantization with a per-file noise model).
