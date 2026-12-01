@@ -41,6 +41,10 @@ A `.rawa` file is a ZIP archive (entries stored, not deflated) containing:
 - `lossy` (q modes only): `transform` (**format 2, required**: `anscombe_c1`); noise model `g`, `r`; step `k`;
   **format 2:** `min_step` (minimum step in DN, see `anscombe_c1`; rawarch 1.1.0 writes 1; absent means 0); `qmin`; `qsat`; format 1 only: offset `o`; `noise_fit` (diagnostics); `added_error_sigma` (RMS over the visible
   area, in σ); **format 2:** `error_by_band` (below).
+- `fallback` (format 2, optional): present when a q mode was requested but the archive was written lossless
+  (`mode` is then `lossless` and there is no `lossy` block): `{"requested_mode": "q025" | "q050", "reason": text}`.
+  rawarch falls back when the noise model cannot be fitted, or when the worst band (≥ 0.5 % of the pixels) exceeds
+  0.11σ for q025 or 0.20σ for q050. Decoders can ignore it.
 - `core_exif`, `software` (versions of rawarch, licmt + LICT bitstream or zli, LibRaw, rawpy, numpy), `created`.
 
 **Pixel fingerprint**: SHA-256 over `struct.pack("<II", H, W)` followed by the pixel array as little-endian `uint16`,

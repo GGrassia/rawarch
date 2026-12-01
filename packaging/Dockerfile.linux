@@ -1,0 +1,21 @@
+# Build environment for the Linux single-file executable (see build-linux-docker.sh / .ps1).
+# Ubuntu 22.04 (glibc 2.35): the result runs on Ubuntu 22.04+, Debian 12+, Fedora 35+ and other x86-64 distributions
+# with glibc >= 2.35. PySide6 6.12 needs glibc >= 2.34, so an older base is not possible.
+# The libxcb-* packages are here so that PyInstaller bundles them: Qt's X11 plugin needs them, and minimal desktops
+# often lack libxcb-cursor0.
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends software-properties-common gpg-agent ca-certificates \
+ && add-apt-repository -y ppa:deadsnakes/ppa \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends python3.12 python3.12-venv python3.12-dev \
+        build-essential make cmake git binutils \
+        libgl1 libegl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3 \
+        libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-render0 \
+        libxcb-shape0 libxcb-xkb1 libxcb-util1 libxkbcommon-x11-0 \
+ && rm -rf /var/lib/apt/lists/*
+COPY requirements-build.txt /tmp/requirements-build.txt
+RUN python3.12 -m venv /opt/venv \
+ && /opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-build.txt
+ENV RAWARCH_BUILD_WORK=/tmp/rawarch-build

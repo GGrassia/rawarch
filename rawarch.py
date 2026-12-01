@@ -25,6 +25,8 @@ CFA_SIZES = (2, 6)            # Bayer 2x2, Fujifilm X-Trans 6x6
 ERROR_BANDS = ("<=0", "1-9", "10-99", "100-999", "1000+")
 ERROR_BAND_EDGES = (0.5, 9.5, 99.5, 999.5)
 BAND_MIN_SHARE = 0.005        # fasce con meno pixel di cosi' non contano per la "peggiore"
+# errore aggiunto massimo (sigma) nella fascia peggiore: oltre, il file viene archiviato in lossless
+LOSSY_LIMITS = {"q025": 0.11, "q050": 0.20}
 OPENZL_LEVEL = 22             # livello massimo di OpenZL (stesso intervallo di zstd)
 OPENZL_PROFILE = "le-u16"
 ZL_MAGIC_BASE = 0xD7B1A5C0    # i frame OpenZL iniziano con base + versione del formato (little-endian)
@@ -67,11 +69,15 @@ def dist_dir():
 
 
 def find_tool(name, env, project):
-    """Cerca un eseguibile: variabile d'ambiente, accanto allo script, progetto affiancato, ../dist/<sistema>, PATH."""
+    """Cerca un eseguibile: variabile d'ambiente, incluso nell'eseguibile unico (build PyInstaller), accanto allo
+    script, progetto affiancato, ../dist/<sistema>, PATH."""
     here = os.path.dirname(os.path.abspath(__file__))
     cands = [os.environ.get(env)]
-    for base in (os.path.join(here, name), os.path.join(here, "..", project, name),
-                 os.path.join(here, "..", "dist", dist_dir(), name)):
+    bases = [os.path.join(here, name), os.path.join(here, "..", project, name),
+             os.path.join(here, "..", "dist", dist_dir(), name)]
+    if getattr(sys, "frozen", False):
+        bases.insert(0, os.path.join(sys._MEIPASS, "tools", name))
+    for base in bases:
         cands += [base + ".exe", base] if os.name == "nt" else [base, base + ".exe"]
     cands.append(shutil.which(name))                          # su Windows which() trova anche name.exe
     for c in cands:
@@ -903,19 +909,35 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     tmp = out + ".partial"
     try:
         with tempfile.TemporaryDirectory() as td:
-            if mode == "lossless":
-                payload = raw
-                final = raw
-            else:
+            fallback = None
+            if mode != "lossless":
                 stage(report, "noise")
                 vt, vl, vh, vw = vis
-                gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
-                payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode])
-                final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params)
-                # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
-                err, bands = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0,
-                                         pattern, black, gain, read)
-                manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4), error_by_band=bands)
+                try:
+                    gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
+                except ValueError as e:
+                    fallback = f"stima del rumore non riuscita ({e})"
+                if fallback is None:
+                    payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode])
+                    final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params)
+                    # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
+                    err, bands = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0,
+                                             pattern, black, gain, read)
+                    worst = worst_band(bands)
+                    if worst and worst[1] > LOSSY_LIMITS[mode]:
+                        fallback = (f"errore aggiunto {worst[1]:.3f}σ nella fascia {worst[0]} DN, oltre il limite di "
+                                    f"{LOSSY_LIMITS[mode]:.2f}σ per {mode}")
+                    else:
+                        manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4),
+                                                 error_by_band=bands)
+                if fallback is not None:
+                    # mai un archivio lossy fuori dai limiti promessi: si ripiega sul lossless e lo si dice
+                    manifest["mode"] = "lossless"
+                    manifest["fallback"] = {"requested_mode": mode, "reason": fallback}
+                    report("warning", message=f"{fallback}: archiviato in lossless invece di {mode}")
+            if manifest["mode"] == "lossless":
+                payload = raw
+                final = raw
             manifest["raw"]["sha256_pixels_payload"] = sha256_array(final)
             stage(report, "encode")
             comp, manifest["payload"] = encode_payload(payload, codec, payload_layout(codec, n), jobs, td)
@@ -1226,12 +1248,14 @@ def cmd_archive(args, rep):
                 report("warning", message=f"originale non spostato nel cestino: {e}")
         tot_in += si; tot_out += so; ok += 1
         thumb = out + ".jpg" if args.thumbs and os.path.exists(out + ".jpg") else None
-        worst = worst_band(read_manifest(out)["lossy"]["error_by_band"]) if err is not None else None
+        man = read_manifest(out)
+        worst = worst_band(man["lossy"]["error_by_band"]) if err is not None else None
         rep.event("done", i=i, path=f, out=out, in_bytes=si, out_bytes=so, seconds=round(dt, 1),
                   added_error_sigma=err, worst_band=worst and {"band": worst[0], "rms_sigma": worst[1]},
-                  thumbnail=thumb, trashed=trashed)
+                  mode=man["mode"], fallback=man.get("fallback"), thumbnail=thumb, trashed=trashed)
         extra = f", errore aggiunto {err:.3f}σ" if err is not None else ""
         extra += f" (fascia peggiore {worst[0]} DN: {worst[1]:.3f}σ)" if worst else ""
+        extra += f", in lossless invece di {man['fallback']['requested_mode']}" if "fallback" in man else ""
         extra += ", originale nel cestino" if trashed else ""
         rep.text(f"OK  {f} -> {out}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}")
     if tot_in:

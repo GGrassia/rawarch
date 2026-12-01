@@ -96,13 +96,17 @@ def muted(label):
     return label
 
 
-def child_python():
-    """Interpreter for jobs: pythonw on Windows, so that no console window pops up."""
+def child_command(args):
+    """Program and arguments for a job. Single-file build: the same executable runs the CLI when given a command.
+    From source: rawarch.py under pythonw on Windows, so that no console window pops up."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, args
+    exe = sys.executable
     if os.name == "nt":
         w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         if os.path.exists(w):
-            return w
-    return sys.executable
+            exe = w
+    return exe, ["-u", os.path.abspath(rawarch.__file__)] + args
 
 
 def reveal(path):
@@ -257,7 +261,7 @@ class Job(QObject):
         env.insert("PYTHONUNBUFFERED", "1"); env.insert("PYTHONIOENCODING", "utf-8")
         self.p.setProcessEnvironment(env)
         self.log.emit("$ rawarch " + " ".join(args))
-        self.p.start(child_python(), ["-u", os.path.abspath(rawarch.__file__)] + args + ["--progress", "json"])
+        self.p.start(*child_command(args + ["--progress", "json"]))
 
     def _stdout(self):
         self.buf += bytes(self.p.readAllStandardOutput())
@@ -282,7 +286,7 @@ class Job(QObject):
 
     def _error(self, err):
         if err == QProcess.ProcessError.FailedToStart:
-            self.log.emit(f"Could not start {child_python()}")
+            self.log.emit(f"Could not start {child_command([])[0]}")
             self.finished.emit(-1)
 
     def running(self):
@@ -907,7 +911,9 @@ class MainWindow(QMainWindow):
             s["ok"] += 1; s["done_bytes"] += s["cur_bytes"]; s["work_bytes"] += s["cur_bytes"]
             if "in_bytes" in e and s["kind"] == "archive":
                 s["in"] += e["in_bytes"]; s["out"] += e["out_bytes"]
-            self.log.appendPlainText(f"OK  {e['path']}" + (f" -> {e['out']}" if "out" in e else ""))
+            fb = e.get("fallback")
+            self.log.appendPlainText(f"OK  {e['path']}" + (f" -> {e['out']}" if "out" in e else "")
+                                     + (f"  (lossless instead of {fb['requested_mode']})" if fb else ""))
         elif ev == "skip":
             s["skipped"] += 1; s["done_bytes"] += e["bytes"]
         elif ev == "error":

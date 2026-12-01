@@ -1,0 +1,5 @@
+# run inside Linux/macOS shells and Docker: never CRLF, even in a Windows checkout
+*.sh text eol=lf
+packaging/Dockerfile.* text eol=lf
+# archive fixtures are binary
+*.rawa binary

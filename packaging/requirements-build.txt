@@ -1,0 +1,11 @@
+# Exact versions for the single-file builds (packaging/build.py), tested together.
+# Change them deliberately, then rebuild and let the smoke test run.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+rawpy==0.28.0
+numpy==2.5.5
+tifffile==2026.11.26
+Pillow==13.0.0
+send2trash==2.2.0
+# QtCore, QtGui and QtWidgets only: the full PySide6 package would add ~500 MB of unused modules
+PySide6-Essentials==6.12.0

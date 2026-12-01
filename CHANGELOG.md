@@ -37,6 +37,11 @@ misreading them. licmt and its bitstream (LICT 1) are unchanged.
   bits. Decoded pixels are identical with and without it (same error in every band on all 7 test files). Saving,
   q025: D3S −4.5 % licmt / −3.3 % OpenZL, D4 −1.5 % / −1.5 %, Sony ARW −0.1 % / −2.3 %; q050 and the CR3, X-T1,
   X-T5 and DJI files (read noise ≥ 1.8 DN): within ±0.3 %.
+- **Fallback to lossless.** A q mode file is written lossless, with a warning, when its noise model cannot be fitted
+  (before: an error, file not archived) or when its worst band (≥ 0.5 % of the pixels) exceeds 0.11σ for q025 or
+  0.20σ for q050. No lossy archive leaves the limits. The manifest records `fallback` (`requested_mode`, `reason`);
+  the CLI `OK` line ends with "in lossless invece di q0xx", the `done` event carries `mode` and `fallback`. None of
+  the 7 test files triggers it (worst: 0.176σ q050, 0.092σ q025).
 - **Lossy archives get larger**, as expected (archive sizes, MB, 1.0.2 → 1.1.0):
 
   | File | licmt q025 | licmt q050 | OpenZL q025 | OpenZL q050 |
@@ -98,6 +103,12 @@ misreading them. licmt and its bitstream (LICT 1) are unchanged.
   format version, level, profile and transform); decoding picks the codec from it.
 
 ### Other
+- **Single-file executables** (`packaging/`): one file per system with Python, libraries, GUI, licmt and zli inside;
+  no arguments opens the GUI, a command runs the CLI. `build-windows.ps1`, `build-linux-docker.ps1` / `.sh` (Ubuntu
+  22.04, glibc ≥ 2.35) and `build-unix.sh` (Linux or macOS natively). Each build checks licmt's conformance tests,
+  smoke-tests the result (both codecs, Bayer and X-Trans, lossless pixels compared, `--progress json`, fallback, GUI
+  start) and writes a SHA-256. Tool lookup checks the tools bundled in the executable first (after the environment
+  variables); the GUI runs its jobs as a second copy of the same executable.
 - **GUI** (`rawarch_gui.py`, or `rawarch-gui` after `pip install .[gui]`; PySide6): source/output folders with drag &
   drop, subfolders, codec and mode with size and time estimates, thumbnails, delete originals (with confirmation),
   thumbnail grid, viewer with metadata, restore and verify, progress with ETA, stop/cancel, keeps the computer

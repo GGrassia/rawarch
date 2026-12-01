@@ -81,6 +81,23 @@ versione prima di usarli, e ogni archivio registra le versioni di rawarch e del 
 
 **Esegui `make test` di licmt su ogni macchina e dopo ogni ricompilazione.** Controlla che questa compilazione produca esattamente gli stessi bit della versione di riferimento: è la garanzia che gli archivi creati su un computer si leggono su un altro (vedi §6.1).
 
+### 2.1 Eseguibile unico (senza installare Python)
+
+`packaging/` costruisce un solo file eseguibile per sistema, con dentro Python, le librerie, la GUI, `licmt` e `zli`:
+`rawarch-1.1.0-windows-x64.exe`, `rawarch-1.1.0-linux-x64`, `rawarch-1.1.0-macos-<arch>`. Senza argomenti (o con
+doppio clic) apre la GUI; con un comando (`archive`, `restore`, `verify`, `info`, `--version`) è la riga di comando:
+`rawarch-1.1.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025`.
+
+```
+powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
+powershell -ExecutionPolicy Bypass -File packaging\build-linux-docker.ps1  # Linux, da Windows con Docker Desktop
+bash packaging/build-linux-docker.sh                                       # Linux, da Linux/macOS con Docker
+bash packaging/build-unix.sh                                               # sul sistema stesso (Linux o macOS)
+```
+
+Ogni build controlla licmt con i test di conformità, poi prova il file prodotto (archivia, verifica e ripristina DNG
+sintetici con entrambi i codec, avvia la GUI) e scrive l'impronta `.sha256`. Dettagli in `packaging/README.md`.
+
 ## 3. Uso
 
 ### 3.1 Interfaccia grafica
@@ -261,7 +278,7 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
   più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia) e i
   file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come
   prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
-- Il modello di rumore viene stimato automaticamente su ogni file. Se la stima fallisce (immagini senza zone uniformi, file anomali), quel file dà errore: archivialo in `lossless`.
+- Il modello di rumore viene stimato automaticamente su ogni file, e l'errore aggiunto viene misurato fascia per fascia. Se la stima fallisce (immagini senza zone uniformi, file anomali) o se una fascia con almeno lo 0,5% dei pixel supera il limite (0,11σ in `q025`, 0,20σ in `q050`), quel file viene archiviato in **lossless**, con un AVVISO e la riga `OK` che termina con "in lossless invece di q025/q050". Nessun archivio lossy esce dai limiti; il manifesto registra la modalità richiesta e il motivo (`fallback`).
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.
 - Il rumore aggiunto è proporzionale a quello già presente, quindi resta invisibile anche con stretch e sviluppi molto spinti. Misurato sui file di prova sviluppati con +4 e +7 EV: rumore nelle ombre aumentato al massimo dello 0,4% in `q025` e dell'1,5% in `q050` (fino al 6,7% con la 1.0.2); le differenze dall'originale sono grana fine e uniforme, senza bande né macchie. Fai comunque una prova con il tuo flusso di lavoro (denoise AI incluso) prima di convertire un intero archivio.

@@ -36,13 +36,17 @@ XTRANS = [[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1],      # 0 R
           [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]]
 
 
-def synthetic_dng(path_noext, h=512, w=768, gain=0.5, read=9.0, black=512, white=16383, seed=7, pattern=BAYER, dark=False):
-    """dark: most pixels within 10 sigma of black (astro-like), a bright gradient on the right quarter for the noise fit."""
+def synthetic_dng(path_noext, h=512, w=768, gain=0.5, read=9.0, black=512, white=16383, seed=7, pattern=BAYER, dark=False,
+                  level=None):
+    """dark: most pixels within 10 sigma of black (astro-like), a bright gradient on the right quarter for the noise fit.
+    level: a uniform scene at that level (DN above black): no noise model can be fitted on it."""
     from rawarch_vendor.pidng.core import RAW2DNG, DNGTags, Tag
     from rawarch_vendor.pidng.defs import PhotometricInterpretation, CalibrationIlluminant
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:h, 0:w]
-    if dark:
+    if level is not None:
+        scene = np.full((h, w), float(level))
+    elif dark:
         scene = 30 * (xx / w) * (0.5 + 0.5 * np.sin(yy / 23.0) ** 2)            # 0..~40 DN above black
         scene[h // 4:h // 2, w // 8:w // 3] = 0                                 # sky background: signal exactly 0
         scene[h // 3:h // 3 + 3, w // 2:w // 2 + 3] = 3000                      # a few stars
@@ -278,6 +282,29 @@ def test_cfa_rejected(td):
     check("CFA check: Bayer and X-Trans accepted; 3x3, RGBE, monochrome, none refused", ok)
 
 
+def test_fallback(td, src, codec):
+    """A lossy archive outside the limits, or whose noise cannot be measured, is written lossless and says so."""
+    import rawpy
+    for why, path, limits in (("error over the limit", src, {"q025": 0.11, "q050": 0.01}),
+                              ("noise fit impossible", synthetic_dng(os.path.join(td, "FLAT"), 128, 192, level=2000)[0],
+                               rawarch.LOSSY_LIMITS)):
+        saved, rawarch.LOSSY_LIMITS = rawarch.LOSSY_LIMITS, limits
+        warnings = []
+        try:
+            out, si, so, dt, err = rawarch.archive_one(path, os.path.join(td, "fallback"), "q050", 2, True, codec,
+                                                       report=lambda ev, **kw: ev == "warning" and warnings.append(kw))
+        finally:
+            rawarch.LOSSY_LIMITS = saved
+        man = rawarch.read_manifest(out)
+        _, _, _, back = rawarch.decode_archive(out, 2)
+        with rawpy.imread(path) as rp:
+            orig = rp.raw_image.copy()
+        ok = (man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q050" and "lossy" not in man
+              and err is None and len(warnings) == 1 and "lossless" in warnings[0]["message"]
+              and np.array_equal(back, orig))
+        check(f"fallback to lossless: {why}", ok, man.get("fallback", {}).get("reason", ""))
+
+
 def test_thumbnail(td, src, codec):
     from PIL import Image
     out, *_ = rawarch.archive_one(src, os.path.join(td, "thumbs"), "lossless", 2, True, codec, thumb=True)
@@ -374,6 +401,7 @@ def test_cancel(td, src):
 
 
 def main():
+    sys.stdout.reconfigure(errors="replace")              # messages with σ on a non-UTF-8 console
     codecs = [c for c in rawarch.CODECS if available(c)]
     with tempfile.TemporaryDirectory() as td:
         src, _ = synthetic_dng(os.path.join(td, "SYNTH_0001"))
@@ -384,6 +412,7 @@ def main():
         test_dark_scene(td, codecs)
         test_xtrans(td, codecs)
         if codecs:
+            test_fallback(td, src, codecs[0])
             test_thumbnail(td, src, codecs[-1])
             test_cli(td, src, codecs[-1])
         if "licmt" in codecs:
