@@ -18,6 +18,7 @@ FORMAT_VERSION = 2            # versione scritta e massima letta; il formato 1 (
 __version__ = "1.1.0"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
+MIN_STEP = 1  # passo minimo di quantizzazione in DN (anscombe_c1, lossy.min_step)
 CODECS = ("openzl", "licmt")  # il primo e' il predefinito
 CFA_SIZES = (2, 6)            # Bayer 2x2, Fujifilm X-Trans 6x6
 # fasce di livello sopra il nero (DN) per il rapporto dell'errore aggiunto, con i confini tra una fascia e l'altra
@@ -740,27 +741,39 @@ def lossy_inverse(idx, top, left, pattern, black, white, p):
     return out
 
 
-def anscombe_c1(S, g, r):
-    """T(S) = (2/g)*sqrt(g*S + r) per S >= 0, T0 + S/sqrt(r) per S < 0, con T0 = (2/g)*sqrt(r): stessi valore e
-    pendenza (1/sqrt(r)) in S = 0, dT/dS = 1/sigma(S) ovunque."""
-    T0 = (2 / g) * np.sqrt(r)
-    return np.where(S >= 0, (2 / g) * np.sqrt(g * np.maximum(S, 0) + r), T0 + S / np.sqrt(r))
+def c1_knee(g, r, k, m):
+    """Ginocchio della retta: (S1, s1) con s1 = sigma(S1). Senza passo minimo (m = 0) o se gia' k*sqrt(r) >= m e'
+    S1 = 0, s1 = sqrt(r); altrimenti s1 = m/k e S1 = (s1^2 - r)/g > 0, il livello dove il passo k*sigma vale m DN."""
+    if m > 0 and k * np.sqrt(r) < m:
+        s1 = m / k
+        return (s1 * s1 - r) / g, s1
+    return 0.0, float(np.sqrt(r))
 
 
-def anscombe_c1_inverse(T, g, r):
-    """S(T) = ((T*g/2)^2 - r)/g se T >= T0, altrimenti (T - T0)*sqrt(r). IEEE double, operazioni in quest'ordine."""
-    T0 = (2 / g) * np.sqrt(r)
-    return np.where(T >= T0, ((T * g / 2) ** 2 - r) / g, (T - T0) * np.sqrt(r))
+def anscombe_c1(S, g, r, k=1.0, m=0):
+    """T(S) = (2/g)*sqrt(g*S + r) per S >= S1, T1 + (S - S1)/s1 per S < S1, con T1 = (2/g)*s1 (vedi c1_knee):
+    stessi valore e pendenza (1/s1) in S1. Sopra S1 dT/dS = 1/sigma(S); sotto, il passo k*s1 vale almeno m DN."""
+    S1, s1 = c1_knee(g, r, k, m)
+    T1 = (2 / g) * s1
+    return np.where(S >= S1, (2 / g) * np.sqrt(g * np.maximum(S, S1) + r), T1 + (S - S1) / s1)
 
 
-def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k):
+def anscombe_c1_inverse(T, g, r, k=1.0, m=0):
+    """S(T) = ((T*g/2)^2 - r)/g se T >= T1, altrimenti S1 + (T - T1)*s1. IEEE double, operazioni in quest'ordine."""
+    S1, s1 = c1_knee(g, r, k, m)
+    T1 = (2 / g) * s1
+    return np.where(T >= T1, ((T * g / 2) ** 2 - r) / g, S1 + (T - T1) * s1)
+
+
+def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k, m=None):
     """Trasformazione anscombe_c1 (vedi anscombe_c1), q = round(T/k): il passo e' k*sigma(S) a ogni livello,
-    anche al nero e sotto."""
+    anche al nero e sotto, ma mai sotto m DN (passi piu' fini degli interi costano bit senza aggiungere precisione)."""
+    m = MIN_STEP if m is None else m
     q = np.empty(raw.shape, dtype=np.int32)
     for r0 in range(0, raw.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, raw.shape[0])
         S = raw[r0:r1].astype(np.float64) - black_map(raw.shape, top, left, pattern, black, r0, r1)
-        q[r0:r1] = np.round(anscombe_c1(S, g, r) / k)
+        q[r0:r1] = np.round(anscombe_c1(S, g, r, k, m) / k)
     sat = raw >= white
     qmin = int(q.min())
     qsat = int(q[~sat].max()) + 1 if (~sat).any() else int(q.max()) + 1
@@ -768,18 +781,20 @@ def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k):
     q -= qmin
     if q.max() > 65535:
         raise ValueError("indici di quantizzazione fuori scala")
-    return q.astype(np.uint16), {"transform": "anscombe_c1", "g": g, "r": r, "k": k, "qmin": qmin, "qsat": qsat}
+    return q.astype(np.uint16), {"transform": "anscombe_c1", "g": g, "r": r, "k": k, "min_step": m,
+                                 "qmin": qmin, "qsat": qsat}
 
 
 def lossy_inverse_v2(idx, top, left, pattern, black, white, p):
     """Inversa di anscombe_c1, in IEEE double nell'ordine scritto (la verifica confronta l'impronta SHA-256):
-    T = q*k, S = anscombe_c1_inverse(T), valore = clip(round(S + b), 0, white - 1); q == qsat -> white."""
+    T = q*k, S = anscombe_c1_inverse(T), valore = clip(round(S + b), 0, white - 1); q == qsat -> white.
+    min_step assente vale 0 (nessun passo minimo)."""
     out = np.empty(idx.shape, dtype=np.uint16)
     for r0 in range(0, idx.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, idx.shape[0])
         q = idx[r0:r1].astype(np.int64) + p["qmin"]
         T = q.astype(np.float64) * p["k"]
-        S = anscombe_c1_inverse(T, p["g"], p["r"])
+        S = anscombe_c1_inverse(T, p["g"], p["r"], p["k"], p.get("min_step", 0))
         o = np.clip(np.round(S + black_map(idx.shape, top, left, pattern, black, r0, r1)), 0, white - 1)
         o[q == p["qsat"]] = white
         out[r0:r1] = o

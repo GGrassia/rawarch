@@ -6,14 +6,15 @@ End-to-end test for rawarch. Needs licmt (../licmt, ../dist/<os>, PATH or RAWARC
 Builds small synthetic DNGs with realistic sensor noise, then:
   - for each codec and mode: archive -> verify -> restore -> check the restored DNG against the source;
   - OpenZL payload transform (2x2 and 6x6 phase planes): exact round trip on arbitrary 16-bit data;
-  - lossy transform anscombe_c1: continuity at black, monotonicity, error within one step, saturation;
+  - lossy transform anscombe_c1: knee and continuity (with and without min_step), monotonicity, error within one
+    step, exact below a knee whose step is <= 1 DN, saturation;
   - dark (astro-like) scene: added error per level band within the limits, both codecs;
   - X-Trans (6x6) DNG: lossless round trip, noise model, lossy limits, restored CFA pattern; CFA check;
   - thumbnail sidecar (.rawa.jpg) with date and archive reference;
   - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel.
 Runs in about a minute.
 """
-import json, os, shutil, subprocess, sys, tempfile
+import itertools, json, os, shutil, subprocess, sys, tempfile
 import numpy as np
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -125,7 +126,7 @@ def test_codecs(td, src, codecs):
             ok &= P["shape"] == list(orig.shape)
             if mode != "lossless":
                 L = man["lossy"]
-                ok &= L["transform"] == "anscombe_c1" and "o" not in L and set(L["error_by_band"]) == set(rawarch.ERROR_BANDS)
+                ok &= L["transform"] == "anscombe_c1" and L["min_step"] == 1 and "o" not in L and set(L["error_by_band"]) == set(rawarch.ERROR_BANDS)
             if codec == "licmt":
                 ok &= P["codec"] == "licmt" and P["codec_version"] and P["lict_bitstream"] == 1
             else:
@@ -156,35 +157,43 @@ NOISE_MODELS = ((0.733, 2.45), (0.357, 1.0), (11.0, 360.0))
 
 
 def test_lossy_transform():
-    ok_c, ok_m, ok_r, ok_s = True, True, True, True
-    for g, r in NOISE_MODELS:
-        T0 = (2 / g) * np.sqrt(r)
-        # continuity at S = 0: same value, same slope 1/sqrt(r) on both sides
-        e = 1e-6 * np.sqrt(r)
-        left = (rawarch.anscombe_c1(np.array(0.0), g, r) - rawarch.anscombe_c1(np.array(-e), g, r)) / e
-        right = (rawarch.anscombe_c1(np.array(e), g, r) - rawarch.anscombe_c1(np.array(0.0), g, r)) / e
-        ok_c &= bool(rawarch.anscombe_c1(np.array(0.0), g, r) == T0)
-        ok_c &= abs(left * np.sqrt(r) - 1) < 1e-5 and abs(right * np.sqrt(r) - 1) < 1e-5
-        ok_c &= bool(rawarch.anscombe_c1_inverse(np.array(T0), g, r) == 0.0)
+    ok_c, ok_m, ok_r, ok_s, ok_x, ok_k = True, True, True, True, True, True
+    for (g, r), k, m in itertools.product(NOISE_MODELS, (0.25, 0.5), (0, 1)):
+        S1, s1 = rawarch.c1_knee(g, r, k, m)
+        T1 = (2 / g) * s1
+        # the knee is at black without a minimum step or when k*sqrt(r) >= m; otherwise where k*sigma(S1) = m DN
+        ok_k &= (S1 == 0.0 and s1 == np.sqrt(r)) if (m == 0 or k * np.sqrt(r) >= m) else \
+            bool(S1 > 0 and abs(k * np.sqrt(g * S1 + r) - m) < 1e-9)
+        # continuity at the knee: same value, same slope 1/s1 on both sides
+        e = 1e-6 * s1
+        f = lambda x: rawarch.anscombe_c1(np.array(x), g, r, k, m)
+        left, right = (f(S1) - f(S1 - e)) / e, (f(S1 + e) - f(S1)) / e
+        ok_c &= abs(f(S1) - T1) <= 1e-12 * T1
+        ok_c &= abs(left * s1 - 1) < 1e-5 and abs(right * s1 - 1) < 1e-5
+        ok_c &= abs(rawarch.anscombe_c1_inverse(np.array(T1), g, r, k, m) - S1) <= 1e-9 * max(1.0, S1)
         # strictly monotonic, forward and inverse
         S = np.arange(-4000, 20000, 0.25)
-        T = rawarch.anscombe_c1(S, g, r)
-        ok_m &= bool(np.all(np.diff(T) > 0)) and bool(np.all(np.diff(rawarch.anscombe_c1_inverse(T, g, r)) > 0))
+        T = rawarch.anscombe_c1(S, g, r, k, m)
+        ok_m &= bool(np.all(np.diff(T) > 0)) and bool(np.all(np.diff(rawarch.anscombe_c1_inverse(T, g, r, k, m)) > 0))
         # inverse(forward(S)) within one step k*sigma(S) (+0.5 DN for rounding to integers), saturation exact
-        for k in (0.25, 0.5):
-            black, white = 600, 16383
-            raw = np.arange(0, white + 1, dtype=np.uint16)[None, :]
-            idx, p = rawarch.lossy_forward_v2(raw, 0, 0, [[0]], [black], white, g, r, k)
-            dec = rawarch.lossy_inverse_v2(idx, 0, 0, [[0]], [black], white, p).astype(np.float64)
-            S = raw.astype(np.float64) - black
-            step = k * np.sqrt(g * np.clip(S, 0, None) + r)
-            sat = raw >= white
-            ok_r &= bool(np.all(np.abs(dec - raw)[~sat] <= step[~sat] + 0.5))
-            ok_s &= bool(np.all(dec[sat] == white)) and bool(np.all(dec[~sat] < white))
-    check("anscombe_c1: value and slope continuous at S = 0", ok_c)
+        black, white = 600, 16383
+        raw = np.arange(0, white + 1, dtype=np.uint16)[None, :]
+        idx, p = rawarch.lossy_forward_v2(raw, 0, 0, [[0]], [black], white, g, r, k, m)
+        dec = rawarch.lossy_inverse_v2(idx, 0, 0, [[0]], [black], white, p).astype(np.float64)
+        S = raw.astype(np.float64) - black
+        step = k * np.sqrt(g * np.clip(S, 0, None) + r)
+        sat = raw >= white
+        ok_r &= p["min_step"] == m and bool(np.all(np.abs(dec - raw)[~sat] <= np.maximum(step, m)[~sat] + 0.5))
+        ok_s &= bool(np.all(dec[sat] == white)) and bool(np.all(dec[~sat] < white))
+        # below the knee a step of at most 1 DN stores integers exactly
+        if k * s1 <= 1:
+            ok_x &= bool(np.all(dec[S < S1] == raw[S < S1]))
+    check("anscombe_c1: knee where the step reaches min_step", ok_k)
+    check("anscombe_c1: value and slope continuous at the knee", ok_c)
     check("anscombe_c1: forward and inverse strictly monotonic", ok_m)
     check("anscombe_c1: inverse(forward(S)) within one step", ok_r)
     check("anscombe_c1: saturated pixels decode to exactly white", ok_s)
+    check("anscombe_c1: exact below the knee when its step is <= 1 DN", ok_x)
 
 
 def band_errors(orig, back, black, g, r):

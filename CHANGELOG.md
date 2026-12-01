@@ -24,20 +24,41 @@ misreading them. licmt and its bitstream (LICT 1) are unchanged.
   | Nikon D3S ISO 3200 (`iss030e122639.NEF`) | 1.28σ (≤0 DN), 0.74σ (1–9) | 0.18σ | 0.42σ (1–9) | 0.08σ |
   | Nikon D4 ISO 6400 (`iss042e297200.NEF`) | 1.00σ (≤0), 0.98σ (1–9) | 0.15σ | 1.00σ (≤0), 0.47σ (1–9) | 0.09σ |
   | Fujifilm X-T1 X-Trans (`sample.RAF`) | — (unsupported) | 0.15σ | — | 0.09σ |
+  | Canon EOS R5 ISO 4000 (`7002764180.cr3`) | 0.26σ (10–99) | 0.14σ | 0.13σ (10–99) | 0.07σ |
+  | Sony ARW ISO 100 (`95287866….arw`) | 0.29σ (10–99) | 0.15σ | 0.16σ (10–99) | 0.09σ |
+  | Fujifilm X-T5 X-Trans, compressed RAF (`8287569312.raf`) | — (unsupported) | 0.15σ | — | 0.09σ |
+  | DJI / Hasselblad L3D-100c DNG (`DJI_…_0342_D.DNG`) | 0.16σ (100–999) | 0.15σ | 0.09σ (1000+) | 0.09σ |
 
+  The CR3 was affected as predicted (1.0.2 q050: 0.46σ at ≤0 DN, 0.26σ at 10–99 DN), less than the NEFs because
+  under 9 % of its pixels are within 100 DN of black. The DJI file has almost no pixels near black.
+- **Minimum step of 1 DN** (`lossy.min_step`, written as 1): below the level where k·σ reaches 1 DN the transform
+  continues as a straight line with a step of exactly 1 DN (`anscombe_c1` with a knee, see ARCHIVE_FORMAT.md).
+  Raw values are integers, so a finer step rounds nothing away; those pixels are still stored exactly, in fewer
+  bits. Decoded pixels are identical with and without it (same error in every band on all 7 test files). Saving,
+  q025: D3S −4.5 % licmt / −3.3 % OpenZL, D4 −1.5 % / −1.5 %, Sony ARW −0.1 % / −2.3 %; q050 and the CR3, X-T1,
+  X-T5 and DJI files (read noise ≥ 1.8 DN): within ±0.3 %.
 - **Lossy archives get larger**, as expected (archive sizes, MB, 1.0.2 → 1.1.0):
 
   | File | licmt q025 | licmt q050 | OpenZL q025 | OpenZL q050 |
   |---|---|---|---|---|
-  | D3S ISO 3200 NEF (12 MP, 10.7 MB) | 4.83 → 6.93 (+43 %) | 3.32 → 5.38 (+62 %) | 5.53 → 7.54 (+36 %) | 4.42 → 6.26 (+42 %) |
-  | D4 ISO 6400 NEF (16 MP, 17.2 MB) | 6.68 → 9.36 (+40 %) | 4.77 → 7.31 (+53 %) | 8.07 → 10.53 (+31 %) | 6.04 → 8.38 (+39 %) |
-  | X-T1 RAF (16 MP, 33.8 MB) | — → 11.57 | — → 9.53 | — → 13.92 | — → 11.82 |
+  | D3S ISO 3200 NEF (12 MP, 10.7 MB) | 4.83 → 6.62 (+37 %) | 3.32 → 5.38 (+62 %) | 5.53 → 7.28 (+32 %) | 4.42 → 6.26 (+42 %) |
+  | D4 ISO 6400 NEF (16 MP, 17.2 MB) | 6.68 → 9.22 (+38 %) | 4.77 → 7.31 (+53 %) | 8.07 → 10.37 (+29 %) | 6.04 → 8.38 (+39 %) |
+  | X-T1 RAF (16 MP, 33.8 MB) | — → 11.55 | — → 9.53 | — → 13.92 | — → 11.82 |
 
   Lossless sizes are unchanged. Both NEFs are dark, high-ISO scenes (≈ 70 % of pixels within 100 DN of black), the
-  worst case for the increase. Not measured here: Canon R5 CR3, Sony ARW, DJI DNG (owner's files), so it is still
-  open whether the CR3 shadows were affected as predicted. With very low read noise the q025 step drops below 1 DN
-  (D3S: k·σ ≈ 0.4 DN at black), so dark pixels are kept exactly, which costs bits without adding precision. Whether
-  to enforce a minimum step of 1 DN is still an open question.
+  worst case for the increase. 1.1.0 sizes on the owner's files (archive MB; lossless / q025 / q050):
+
+  | File | licmt | OpenZL |
+  |---|---|---|
+  | Canon EOS R5 CR3 (45 MP, 58.1 MB) | 50.13 / 24.74 / 18.97 | 54.17 / 29.61 / 22.77 |
+  | Sony ARW (33 MP, 44.4 MB) | 27.78 / 20.62 / 16.53 | 33.44 / 25.12 / 21.40 |
+  | Fujifilm X-T5 compressed RAF (40 MP, 39.3 MB) | 36.04 / 26.95 / 21.96 | 34.44 / 31.43 / 30.27 |
+  | DJI / Hasselblad DNG (100 MP, 121.2 MB) | 107.29 / 52.83 / 40.61 | 112.91 / 67.63 / 54.90 |
+
+- **Editing test** (each file decoded as original, q025, q050 and 1.0.2 q050, developed identically by LibRaw and
+  pushed +4 EV and +7 EV, 600 px shadow crops): the differences from the original look like fine, even grain, with no
+  banding or blotches. Added noise in the pushed crops: q025 ≤ 0.4 %, q050 ≤ 1.5 %; 1.0.2 q050 up to 6.7 % (D3S at
+  +7 EV).
 - Old lossy archives are never rewritten. Re-archive dark photos from the originals if you still have them.
 
 ### Fujifilm X-Trans
@@ -50,15 +71,22 @@ misreading them. licmt and its bitstream (LICT 1) are unchanged.
 - Black levels per phase of the n×n pattern, relative to the visible origin.
 - Noise model: new generic estimator over pairs of adjacent pixels of the same colour (horizontal, vertical,
   diagonal), each pixel in at most one pair; per-pair-type variance in flat blocks, same level bands and 5th-percentile
-  fit as before. On Bayer files it agrees with the 1.0.x G1−G2 fit within 1.5 % (D3S: g +0.7 %, r +1.5 %; D4: g −0.6 %,
-  r 0.0 %; CR3, ARW, DJI not checked here); on synthetic X-Trans and Bayer images it recovers the true model. The
-  1.0.x fit is kept as `fit_noise_g1g2` for comparison.
+  fit as before. On camera Bayer files it agrees with the 1.0.x G1−G2 fit within 1.5 % (D3S: g +0.7 %, r +1.5 %; D4:
+  g −0.6 %, r 0.0 %; Canon R5 CR3: g −0.1 %, r −1.3 %; Sony ARW: g +1.5 %, r 0.0 %); on synthetic X-Trans and Bayer
+  images it recovers the true model. **Exception: the DJI DNG** (g +21 %, r +13 %). Its pixels were processed in the
+  drone (values in steps of 3 DN; neighbouring same-colour pixels have 40–65 % correlated noise, against < 1 % on the
+  CR3), so any estimator built on neighbour differences reads less noise than there is, by an amount that depends on
+  the direction of the pair. Both fits underestimate it; the step is then finer than intended, the safe direction.
+  The 1.0.x fit is kept as `fit_noise_g1g2` for comparison.
 - Restored DNG: `CFARepeatPatternDim` [6, 6], 36-byte `CFAPattern`, `BlackLevelRepeatDim` [1, 1] with one value when
-  all channels are equal (else [6, 6]). sample.RAF: lossless round trip identical (`raw_image_visible` and
-  `raw_pattern` through rawpy), both codecs. Not yet checked by hand in Lightroom, darktable or RawTherapee.
+  all channels are equal (else [6, 6]). sample.RAF (X-T1) and X-T5: lossless round trip identical
+  (`raw_image_visible` and `raw_pattern` through rawpy), both codecs; the same holds for the CR3, ARW and DJI files.
+  On the X-T5, OpenZL beats licmt (34.4 vs 36.0 MB lossless), unlike the X-T1. Not yet checked by hand in Lightroom,
+  darktable or RawTherapee.
 - RAF metadata: the RAF header (six big-endian uint32 at byte 84) gives the embedded JPEG, whose EXIF fills
   `core_exif`; the RAF header, the CFA header block and the EXIF block are stored verbatim in `metadata_blobs/`.
-  Tested on an uncompressed RAF (X-T1); compressed RAFs from newer bodies are untested.
+  Tested on an uncompressed RAF (X-T1) and a compressed one (X-T5: 39.3 MB file, 40 MP); both give make, model,
+  lens and exposure in `core_exif`.
 
 ### OpenZL codec, now the default
 - **OpenZL codec**: fast lossless compression through the OpenZL `zli` program, at its maximum
@@ -86,7 +114,8 @@ misreading them. licmt and its bitstream (LICT 1) are unchanged.
 - pidng 4.0.9 (pure-Python part, MIT licence) is included in `rawarch_vendor/`: no C compiler needed on Windows, and
   the same DNG writer on every system. New dependencies: Pillow, send2trash.
 - Tests: `tests/test_end_to_end.py` covers both codecs × all modes and the new CLI options, the `anscombe_c1`
-  transform (continuity at black, monotonicity, error within one step, saturation), a dark astro-like scene with
+  transform (knee and continuity with and without the minimum step, monotonicity, error within one step, exact below a
+  knee with a step ≤ 1 DN, saturation), a dark astro-like scene with
   per-band limits, a synthetic X-Trans DNG (round trip, noise model, lossy limits, restored pattern) and the CFA check;
   `tests/test_compat.py` decodes format 1 fixtures made by rawarch 1.0.2 (`tests/fixtures/`, built once by
   `tests/make_fixtures.py`); `tests/test_gui.py` (pytest-qt) drives the GUI with real jobs.

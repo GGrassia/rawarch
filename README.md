@@ -29,16 +29,17 @@ Misure sui file di prova (anteprime incorporate rimosse, metadati conservati):
 
 | File | Originale | licmt lossless | licmt q050 | openzl lossless | openzl q025 | openzl q050 |
 |---|---|---|---|---|---|---|
-| Sony ARW (33 MP, ISO basso) | 44,4 MB | 27,8 MB (−37%) | — | 33,4 MB (−25%) | 24,4 MB (−45%) | 19,7 MB (−56%) |
-| Canon R5 CR3 (45 MP, ISO 4000) | 58,1 MB | ~50,4 MB (−13%) | **17,2 MB (−70%)** | 54,2 MB (−7%) | 27,6 MB (−52%) | 22,4 MB (−62%) |
-| DJI DNG | 121,2 MB | — | — | 112,9 MB (−7%) | — | — |
+| Sony ARW (33 MP, ISO 100) | 44,4 MB | 27,8 MB (−37%) | 16,5 MB (−63%) | 33,4 MB (−25%) | 25,1 MB (−43%) | 21,4 MB (−52%) |
+| Canon R5 CR3 (45 MP, ISO 4000) | 58,1 MB | 50,1 MB (−14%) | **19,0 MB (−67%)** | 54,2 MB (−7%) | 29,6 MB (−49%) | 22,8 MB (−61%) |
+| Fujifilm X-T5 RAF compresso (40 MP, ISO 125) | 39,3 MB | 36,0 MB (−8%) | 22,0 MB (−44%) | 34,4 MB (−12%) | 31,4 MB (−20%) | 30,3 MB (−23%) |
+| DJI DNG (100 MP, ISO 100) | 121,2 MB | 107,3 MB (−11%) | 40,6 MB (−66%) | 112,9 MB (−7%) | 67,6 MB (−44%) | 54,9 MB (−55%) |
 
-Le colonne `q025`/`q050` di CR3 e ARW sono state misurate con la trasformazione delle versioni 1.0.x: dalla 1.1.0
-(ombre corrette, §6.5) i file `q` sono più grandi; le misure nuove su NEF e RAF sono nel CHANGELOG.
+Misure della 1.1.0 (ombre corrette, §6.5; passo minimo di 1 DN). Le misure su NEF e RAF X-T1 e il confronto con la
+1.0.2 sono nel CHANGELOG.
 
 Tempi con 8 core, verifica inclusa: openzl circa 6 s per foto (22 s il DNG DJI da 121 MB, misure su Windows); licmt 92 s per l'ARW (Linux; vedi §5).
 
-Stime da ritagli per la modalità `q025` con licmt sul CR3: circa il 48% del lossless.
+`q025` con licmt sul CR3: 24,7 MB, il 49% del lossless.
 
 Il guadagno dipende molto da fotocamera e ISO:
 - **Sony**: la compressione lossless interna è semplice, quindi c'è molto margine.
@@ -263,19 +264,20 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 - Il modello di rumore viene stimato automaticamente su ogni file. Se la stima fallisce (immagini senza zone uniformi, file anomali), quel file dà errore: archivialo in `lossless`.
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.
-- Il rumore aggiunto è proporzionale a quello già presente, quindi resta invisibile anche con stretch e sviluppi molto spinti. Fai comunque una prova con il tuo flusso di lavoro (denoise AI incluso) prima di convertire un intero archivio.
+- Il rumore aggiunto è proporzionale a quello già presente, quindi resta invisibile anche con stretch e sviluppi molto spinti. Misurato sui file di prova sviluppati con +4 e +7 EV: rumore nelle ombre aumentato al massimo dello 0,4% in `q025` e dell'1,5% in `q050` (fino al 6,7% con la 1.0.2); le differenze dall'originale sono grana fine e uniforme, senza bande né macchie. Fai comunque una prova con il tuo flusso di lavoro (denoise AI incluso) prima di convertire un intero archivio.
+- Dove il passo calcolato sarebbe sotto 1 DN (sensori con rumore di lettura molto basso, soprattutto in `q025`) il passo resta di 1 DN: quei pixel, i più scuri, vengono conservati esattamente.
+- **DNG DJI.** I pixel di questi DNG sono già elaborati nel drone (valori a passi di 3 DN, rumore correlato tra pixel vicini): la stima del rumore legge meno rumore di quello reale, quindi il passo è più fine del previsto e i file `q` un po' più grandi, mai peggiori. Alcuni pixel superano il livello di bianco dichiarato (65535 contro 62400): nelle modalità `q` diventano esattamente il bianco, che è comunque il valore a cui ogni programma li taglia.
 
 ### 6.6 File non supportati, o supportati in parte
 
 - **Non supportati** (danno errore): Sigma Foveon, sensori monocromatici, CFA a 4 colori, Fujifilm SuperCCD/EXR, Sony pixel-shift (ARQ), Canon sRAW/mRAW.
-- **Fujifilm X-Trans** (dalla 1.1.0): supportato in tutte le modalità. Testato su un solo file (16 MP, RAF non
-  compresso). Da verificare: i RAF **compressi** dei modelli più recenti (LibRaw li legge, ma qui non sono stati
-  provati) e i **colori in Lightroom** del DNG X-Trans ripristinato: prova qualche file prima di cancellare gli
-  originali.
+- **Fujifilm X-Trans** (dalla 1.1.0): supportato in tutte le modalità. Testato su due file: X-T1 (16 MP, RAF non
+  compresso) e X-T5 (40 MP, RAF compresso). Da verificare: i **colori in Lightroom** del DNG X-Trans ripristinato:
+  prova qualche file prima di cancellare gli originali.
 - **Canon Dual Pixel RAW**: viene archiviata **solo l'immagine principale**. Il secondo sotto-fotogramma, usato per il micro-aggiustamento della messa a fuoco, va perso.
 - **Canon C-RAW e Sony "compressed" (con perdita)**: funzionano. Vengono archiviati i valori già decodificati.
 - Fotocamere uscite dopo la versione di LibRaw installata: aggiorna `rawpy`.
-- **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI, Nikon D3S e D4, Fujifilm X-Trans 16 MP). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
+- **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI, Nikon D3S e D4, Fujifilm X-T1 e X-T5). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
 
 ### 6.7 Integrità e backup
 
@@ -306,7 +308,7 @@ procedura con la stessa fotocamera, e svuota il Cestino solo dopo il passo 5.
 ## 8. Come funziona
 
 1. **Lettura.** LibRaw (tramite `rawpy`) decodifica il mosaico completo (Bayer 2×2 o X-Trans 6×6); i metadati vengono letti direttamente dal file.
-2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde.
+2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde, ma non scende mai sotto 1 DN: i valori raw sono interi, e un passo più fine costerebbe bit senza conservare nulla in più.
 3. **Compressione (`licmt`).** Il mosaico viene diviso in riquadri da 512×512, ciascuno compresso in modo indipendente su un core diverso. In ogni riquadro, separazione nei quattro piani colore, previsione di ogni pixel tramite una decina di predittori combinati (minimi quadrati adattivi), modelli di probabilità contestuali e codifica aritmetica.
    Per X-Trans licmt usa la stessa modalità a 2×2: misurata, è la più efficace anche su quel mosaico.
    **Compressione (`openzl`).** I piani di fase del mosaico (4 per il Bayer, 36 per X-Trans) vengono messi uno sotto l'altro; ogni riga viene sostituita dalla differenza con la riga precedente, e le differenze vengono codificate in zigzag (numeri piccoli, positivi o negativi, diventano numeri piccoli). Tutto è esattamente invertibile. Il risultato passa a OpenZL al livello massimo (22), con il profilo per numeri a 16 bit.

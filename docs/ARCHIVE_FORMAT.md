@@ -39,7 +39,7 @@ A `.rawa` file is a ZIP archive (entries stored, not deflated) containing:
   - openzl: `openzl_format_version` (OpenZL frame format, read from the frame header: first 4 bytes little-endian
     minus `0xD7B1A5C0`), `level` (22), `profile` (`le-u16`), `transform` (`phase-planes/row-delta/zigzag`).
 - `lossy` (q modes only): `transform` (**format 2, required**: `anscombe_c1`); noise model `g`, `r`; step `k`;
-  `qmin`; `qsat`; format 1 only: offset `o`; `noise_fit` (diagnostics); `added_error_sigma` (RMS over the visible
+  **format 2:** `min_step` (minimum step in DN, see `anscombe_c1`; rawarch 1.1.0 writes 1; absent means 0); `qmin`; `qsat`; format 1 only: offset `o`; `noise_fit` (diagnostics); `added_error_sigma` (RMS over the visible
   area, in σ); **format 2:** `error_by_band` (below).
 - `core_exif`, `software` (versions of rawarch, licmt + LICT bitstream or zli, LibRaw, rawpy, numpy), `created`.
 
@@ -86,13 +86,17 @@ zeros) over the whole stack; zigzag `(d << 1) XOR (d >> 15)` on int16. All modul
 Noise model σ(S)² = g·max(S, 0) + r. Encoding: `q = round_half_even(T(S)/k)`; saturated pixels
 (`raw ≥ white_level`) get `qsat = max(q of unsaturated) + 1`; stored values are `q − qmin`.
 
-**`anscombe_c1`** (format 2). With `T0 = (2/g)·sqrt(r)`:
+**`anscombe_c1`** (format 2). With `m = min_step` (0 if absent), the knee `(S1, s1)` is:
+`s1 = m/k` and `S1 = (s1·s1 − r)/g` if `m > 0` and `k·sqrt(r) < m`; otherwise `s1 = sqrt(r)` and `S1 = 0`.
+With `T1 = (2/g)·s1`:
 
-- forward: `T = (2/g)·sqrt(g·S + r)` if `S ≥ 0`, else `T = T0 + S/sqrt(r)`;
-- inverse: `S = ((T·g/2)² − r)/g` if `T ≥ T0`, else `S = (T − T0)·sqrt(r)`.
+- forward: `T = (2/g)·sqrt(g·S + r)` if `S ≥ S1`, else `T = T1 + (S − S1)/s1`;
+- inverse: `S = ((T·g/2)² − r)/g` if `T ≥ T1`, else `S = S1 + (T − T1)·s1`.
 
-The two pieces meet at S = 0 with the same value and the same slope 1/sqrt(r), so the quantization step is k·σ(S) at
-every level, including at and below black.
+The two pieces meet at S1 with the same value and the same slope 1/s1. Above the knee the quantization step is
+k·σ(S); below it, a straight line with step k·s1: k·sqrt(r) (k·σ at black) without a minimum, or exactly m DN when
+k·sqrt(r) < m. Raw values are integers, so a step below 1 DN can't round anything away and only makes the indices
+larger; with `min_step` 1 those pixels are still stored exactly, in fewer bits.
 
 **`offset_v1`** (format 1, decode only). With `o` from the manifest (`max(200, 6·sqrt(r))`):
 
