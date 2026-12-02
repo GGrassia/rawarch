@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-rawarch GUI - compress camera RAW files into .rawa archives and restore them to DNG.
+rawarch GUI - compress camera RAW and TIFF files into .rawa archives and restore them (RAW to DNG, TIFF to TIFF).
 
 The GUI never compresses anything itself: every job runs `rawarch.py ... --progress json` in a child process, which
 reports one JSON event per line and accepts `stop` / `cancel` on stdin. A crash or a cancelled job cannot take the
@@ -133,10 +133,13 @@ def pil_to_qimage(img):
 
 
 def load_preview(path, edge):
-    """QImage of a RAW (its embedded preview) or of a .rawa (its .rawa.jpg sidecar); None if there is none."""
+    """QImage of a RAW (its embedded preview), a TIFF (its pixels) or a .rawa (its .rawa.jpg sidecar); None if there
+    is none."""
     if path.lower().endswith(".rawa"):
         img = QImage(path + ".jpg") if os.path.exists(path + ".jpg") else QImage()
         return None if img.isNull() else img
+    if rawarch.is_tiff_source(path):
+        return pil_to_qimage(rawarch.tiff_source_preview(path, edge))
     import rawpy
     with rawpy.imread(path) as rp:
         return pil_to_qimage(rawarch.preview_image(rp, edge))
@@ -144,9 +147,10 @@ def load_preview(path, edge):
 
 def scan(folder, recursive):
     files = []
-    for f in rawarch.expand([folder], rawarch.RAW_EXT | {".rawa"}, recursive):
+    for f in rawarch.expand([folder], rawarch.INPUT_EXT | {".rawa"}, recursive):
         try:
-            files.append({"path": f, "size": os.path.getsize(f), "kind": "rawa" if f.lower().endswith(".rawa") else "raw"})
+            files.append({"path": f, "size": os.path.getsize(f), "kind": "rawa" if f.lower().endswith(".rawa") else "raw",
+                          "tiff": rawarch.is_tiff_source(f)})
         except OSError:
             pass
     return files
@@ -348,7 +352,7 @@ class Grid(QListWidget):
         s = pix.scaled(ICON, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         p.drawPixmap((ICON.width() - s.width()) // 2, (ICON.height() - s.height()) // 2, s)
         text, color = (("archive", "#2563eb") if e["kind"] == "rawa" else ("✓ archived", "#16a34a") if e.get("archived")
-                       else ("RAW", "#52525b"))
+                       else ("TIFF" if e.get("tiff") else "RAW", "#52525b"))
         f = QFont(self.font()); f.setPointSizeF(7.5); f.setBold(True); p.setFont(f)
         r = p.fontMetrics().boundingRect(text).adjusted(-6, -3, 6, 3)
         r.moveBottomLeft(QPoint(6, ICON.height() - 6))
@@ -451,7 +455,7 @@ class Viewer(QDialog):
         self.title = QLabel(objectName="title"); self.title.setWordWrap(True)
         self.form = QFormLayout()
         self.note = muted(QLabel())
-        self.restore_btn = QPushButton("Restore to DNG…", clicked=self.restore)
+        self.restore_btn = QPushButton("Restore…", clicked=self.restore)
         self.verify_btn = QPushButton("Verify archive", clicked=self.verify)
         reveal_btn = QPushButton("Show in folder", clicked=lambda: reveal(self.entries[self.index]["path"]))
         nav = QHBoxLayout()
@@ -482,7 +486,8 @@ class Viewer(QDialog):
         self.form.addRow(muted(QLabel("Loading…")))
         rawa = e["kind"] == "rawa"
         self.restore_btn.setVisible(rawa); self.verify_btn.setVisible(rawa)
-        self.note.setText("Archive preview is the 1024 px thumbnail: restore to DNG for full resolution." if rawa
+        self.note.setText("Archive preview is the 1024 px thumbnail: restore it for full resolution." if rawa
+                          else "Pixels of the TIFF (dark linear data stretched automatically)." if e.get("tiff")
                           else "Preview embedded in the RAW file by the camera.")
         self.view.set_pixmap(QPixmap())
         pool = QThreadPool.globalInstance()
@@ -510,7 +515,7 @@ class Viewer(QDialog):
 
     def restore(self):
         path = self.entries[self.index]["path"]
-        d = QFileDialog.getExistingDirectory(self, "Restore DNG into", self.main.out.text() or os.path.dirname(path))
+        d = QFileDialog.getExistingDirectory(self, "Restore into", self.main.out.text() or os.path.dirname(path))
         if d:
             self.main.run(["restore", path, "-o", d], "restore")
 
@@ -575,7 +580,7 @@ class MainWindow(QMainWindow):
             banner.setWordWrap(True); L.addWidget(banner)
 
         self._section(L, "Source folder")
-        self.src = QLineEdit(placeholderText="Choose or drop a folder with RAW or .rawa files")
+        self.src = QLineEdit(placeholderText="Choose or drop a folder with RAW, TIFF or .rawa files")
         self.src.editingFinished.connect(self.rescan)
         self._folder_row(L, self.src, "Source folder")
         self.scan_label = muted(QLabel())
@@ -586,10 +591,10 @@ class MainWindow(QMainWindow):
         L.addWidget(self.subfolders)
 
         self._section(L, "Output folder")
-        self.out = QLineEdit(placeholderText="Where archives or DNG files go")
+        self.out = QLineEdit(placeholderText="Where archives or restored files go")
         self.out.editingFinished.connect(self._mark_archived)
         self._folder_row(L, self.out, "Output folder")
-        L.addWidget(muted(QLabel("Compress writes .rawa archives here, Decompress writes DNG files.")))
+        L.addWidget(muted(QLabel("Compress writes .rawa archives here, Decompress writes DNG (from RAW) or TIFF files.")))
 
         self._section(L, "Compression")
         self.codec = self._segmented(L, CODECS, self._options_changed)
@@ -765,7 +770,7 @@ class MainWindow(QMainWindow):
         self.files = [] if isinstance(files, Exception) else files
         raws = [f for f in self.files if f["kind"] == "raw"]
         rawas = [f for f in self.files if f["kind"] == "rawa"]
-        self.scan_label.setText(f"{len(raws)} RAW · {human_bytes(sum(f['size'] for f in raws))}    "
+        self.scan_label.setText(f"{len(raws)} RAW/TIFF · {human_bytes(sum(f['size'] for f in raws))}    "
                                 f"{len(rawas)} archives · {human_bytes(sum(f['size'] for f in rawas))}"
                                 if not isinstance(files, Exception) else f"Cannot read the folder: {files}")
         src = os.path.normpath(self.src.text().strip())
@@ -784,8 +789,8 @@ class MainWindow(QMainWindow):
                 f["archived"] = bool(out) and os.path.exists(
                     os.path.join(od, os.path.splitext(os.path.basename(f["path"]))[0] + ".rawa"))
         n, done = len(self.files), sum(1 for f in self.files if f.get("archived"))
-        self.grid_label.setText((f"{n} file{'s' * (n != 1)}" if n else "No RAW files or archives here yet.")
-                                + (f" · {done} RAW already archived in the output folder" if done else ""))
+        self.grid_label.setText((f"{n} file{'s' * (n != 1)}" if n else "No RAW or TIFF files or archives here yet.")
+                                + (f" · {done} already archived in the output folder" if done else ""))
         self.grid.set_entries(self.files)
         self._update()
 
@@ -815,7 +820,7 @@ class MainWindow(QMainWindow):
         else:
             self.estimate.setText("")
         out = bool(self.out.text().strip())
-        why_c = ("A job is running." if running else "No RAW files in the source folder." if not raws else
+        why_c = ("A job is running." if running else "No RAW or TIFF files in the source folder." if not raws else
                  "Choose an output folder." if not out else "No codec available." if not codec else "")
         why_d = ("A job is running." if running else "No .rawa archives in the source folder." if not rawas else
                  "Choose an output folder." if not out else "")

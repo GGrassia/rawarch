@@ -1,8 +1,34 @@
 # Changelog — rawarch
 
 Versions follow semantic versioning for the *tool*. The *archive format* has its own version number
-(`format_version` in each archive's manifest: 1 = rawarch 1.0.x, 2 = rawarch ≥ 1.1.0). Readers must keep supporting
-every format version for which archives exist.
+(`format_version` in each archive's manifest: 1 = rawarch 1.0.x, 2 = RAW archives of rawarch ≥ 1.1.0, 3 = TIFF
+archives of rawarch ≥ 1.2.0). Readers must keep supporting every format version for which archives exist.
+
+## 1.2.0 — 2026-12-02
+TIFF sources. RAW archives are unchanged and still written as format 2, so rawarch 1.1.x keeps reading them; TIFF
+archives are format **3**, which rawarch 1.1.x refuses instead of misreading. licmt is unchanged.
+
+### New: TIFF sources (lossless, OpenZL)
+- `archive` takes `.tif`/`.tiff` next to the RAW files: grey or RGB, 8 to 64 bits per sample, unsigned, signed or
+  float, any compression tifffile and imagecodecs decode (none, LZW, ZIP, JPEG...), strips or tiles, chunky or planar,
+  either byte order, BigTIFF. `restore` gives back a TIFF with the original name, the same pixels (SHA-256 over the
+  samples, floats bit for bit) and the same tags: the image IFD and the EXIF, GPS and Interoperability IFDs are copied
+  byte for byte (ICC, XMP, IPTC, Photoshop resources included). The restored TIFF is uncompressed.
+- Refused with an error, nothing dropped silently: several pages or images, SubIFDs, Photoshop layers, extra samples
+  (alpha, masks), palette, CMYK, Lab, other bit depths.
+- Lossless only, OpenZL only: q modes assume the noise of a linear raw sensor. `--mode q025/q050` on a TIFF archives it
+  lossless and records `fallback` (a mixed folder: RAW lossy, TIFF lossless); `--codec licmt` uses openzl for TIFFs.
+- Payload transform: channel planes stacked, row delta, zigzag, at the sample width (OpenZL profiles `u8`, `le-u16`,
+  `le-u32`, `le-u64`); floats first mapped to order-preserving integers. Measured on synthetic images: 16-bit RGB
+  export 68 % of the uncompressed size (TIFF ZIP + predictor: 79 %), 8-bit RGB 33 % (39 %), 16-bit grainy B/W scan
+  81 %, float32 astro stack ~70 %. Byte-plane shuffling and a MED predictor were tried and gained ≤ 1 %.
+- Thumbnails (`--thumbs`) and GUI previews from the pixels; dark linear data stretched automatically.
+- Fix: a greyscale TIFF passed directly on the command line was read by LibRaw as a Bayer mosaic and archived as one
+  (restored to a DNG with invented colours). TIFFs now always take the TIFF path.
+
+### Dependencies
+- `imagecodecs` (`imagecodecs==2026.11.11` in the single-file builds): tifffile alone cannot read LZW, JPEG or
+  floating-point-predictor TIFFs.
 
 ## 1.1.0 — 2026-11-30
 Archive format **2** for every new archive (lossless included); format 1 archives still decode exactly as with 1.0.x

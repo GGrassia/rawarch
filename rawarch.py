@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-rawarch - archiviazione compatta di file RAW (CR3, ARW, ...) con ripristino in DNG.
+rawarch - archiviazione compatta di file RAW (CR3, ARW, ...) con ripristino in DNG, e di TIFF (lossless, OpenZL) con
+ripristino in TIFF.
 
   rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050] [--codec openzl|licmt]
-  rawarch.py restore ARCHIVI_O_CARTELLE... -o CARTELLA_DNG
+  rawarch.py restore ARCHIVI_O_CARTELLE... -o CARTELLA_RIPRISTINO
   rawarch.py verify  ARCHIVI_O_CARTELLE...
   rawarch.py info    ARCHIVIO
 
@@ -14,8 +15,10 @@ import argparse, base64, datetime, hashlib, io, json, logging, os, re, shutil, s
 import numpy as np
 
 FORMAT = "rawarch"
-FORMAT_VERSION = 2            # versione scritta e massima letta; il formato 1 (rawarch 1.0.x) resta leggibile
-__version__ = "1.1.0"
+FORMAT_VERSION = 3            # versione massima letta; il formato 1 (rawarch 1.0.x) resta leggibile
+RAW_FORMAT_VERSION = 2        # scritta per i RAW: rawarch 1.1.0 li legge ancora
+TIFF_FORMAT_VERSION = 3       # scritta per i TIFF: rawarch 1.1.x li rifiuta invece di leggerli male
+__version__ = "1.2.0"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
 MIN_STEP = 1  # passo minimo di quantizzazione in DN (anscombe_c1, lossy.min_step)
@@ -32,6 +35,8 @@ OPENZL_PROFILE = "le-u16"
 ZL_MAGIC_BASE = 0xD7B1A5C0    # i frame OpenZL iniziano con base + versione del formato (little-endian)
 THUMB_EDGE = 1024             # lato lungo delle miniature JPEG affiancate agli archivi
 RAW_EXT = {".cr3", ".cr2", ".arw", ".nef", ".raf", ".orf", ".rw2", ".pef", ".dng", ".srw"}
+TIFF_EXT = {".tif", ".tiff"}
+INPUT_EXT = RAW_EXT | TIFF_EXT
 logging.getLogger("tifffile").disabled = True
 
 
@@ -844,6 +849,290 @@ def worst_band(bands):
     return (max(c)[1], max(c)[0]) if c else None
 
 
+# --------------------------------------------------------- sorgenti TIFF
+# Scansioni, export sviluppati, stack astronomici: solo lossless e solo OpenZL (le modalita' q presuppongono il modello
+# di rumore di un sensore raw lineare). Archivi di formato 3, ripristinati come TIFF con gli stessi pixel e tag.
+TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8}
+TIFF_IFD_POINTERS = {34665, 34853, 40965}   # IFD EXIF, GPS, Interoperability (quest'ultimo dentro l'EXIF)
+# Tag dell'IFD principale che descrivono la struttura del file, non l'immagine: li riscrive write_tiff.
+TIFF_STRUCT_CODES = {256, 257, 258, 259, 262, 266, 273, 277, 278, 279, 284, 317, 322, 323, 324, 325, 338, 339, 347,
+                     513, 514, 529, 530, 531, 532}
+TIFF_PROFILES = {1: "u8", 2: "le-u16", 4: "le-u32", 8: "le-u64"}   # profilo di zli per byte per campione
+PHOTOMETRIC = {0: "MinIsWhite", 1: "MinIsBlack", 2: "RGB", 3: "Palette", 4: "Mask", 5: "CMYK", 6: "YCbCr", 8: "CIELab"}
+
+
+def is_tiff_source(path):
+    return os.path.splitext(path)[1].lower() in TIFF_EXT
+
+
+def read_tiff_image(path):
+    """Pixel dell'immagine principale come array (H, W, C) e Photometric. Errore chiaro per tutto cio' che andrebbe
+    perso: piu' pagine, sottoimmagini, livelli Photoshop, canali extra, colori diversi da scala di grigi e RGB."""
+    import tifffile
+    with tifffile.TiffFile(path) as tf:
+        if len(tf.pages) > 1:
+            raise ValueError(f"TIFF con {len(tf.pages)} pagine o immagini: si archiviano solo TIFF a immagine singola")
+        p = tf.pages[0]
+        with open(path, "rb") as f:                             # codici letti in proprio: tifffile scarta i tag che
+            bo, big, first = _tiff_header(f)                    # non riesce a interpretare
+            codes = {e[0] for e in _tiff_ifd(f, first, bo, big)}
+        if 330 in codes:                                        # SubIFDs
+            raise ValueError("TIFF con sottoimmagini (SubIFDs): non supportato")
+        if 37724 in codes:                                      # ImageSourceData
+            raise ValueError("TIFF con livelli Photoshop: salvalo appiattito (senza livelli) per archiviarlo")
+        if 338 in codes:                                        # ExtraSamples
+            raise ValueError("TIFF con canali extra (alfa, maschere): non supportato")
+        ph, spp = int(p.photometric), int(p.samplesperpixel)
+        if ph == 6 and spp == 3 and int(p.compression) == 7:   # JPEG in YCbCr: tifffile lo decodifica in RGB
+            ph = 2
+        if not ((ph in (0, 1) and spp == 1) or (ph == 2 and spp == 3)):
+            raise ValueError(f"TIFF {PHOTOMETRIC.get(ph, ph)} con {spp} canali: si archiviano solo scala di grigi e RGB")
+        if p.dtype is None or p.dtype.kind not in "uif" or p.bitspersample not in (8, 16, 32, 64):
+            raise ValueError(f"TIFF a {p.bitspersample} bit per campione ({p.dtype}): servono 8, 16, 32 o 64 bit")
+        a, axes = p.asarray(), p.axes
+    if axes == "YX":
+        a = a[:, :, None]
+    elif axes == "SYX":                                          # PlanarConfiguration 2: un piano per canale
+        a = a.transpose(1, 2, 0)
+    elif axes != "YXS":
+        raise ValueError(f"TIFF con dimensioni {axes}: non supportato")
+    return np.ascontiguousarray(a, dtype=a.dtype.newbyteorder("=")), ph
+
+
+def sha256_image(a):
+    """Impronta dei pixel di un TIFF: (H, W, C) come tre uint32 little-endian, il tipo numpy little-endian (dtype.str,
+    es. '<u2' o '|u1') seguito da un byte 0, poi i campioni little-endian in ordine riga, colonna, canale."""
+    dt = a.dtype.newbyteorder("<")
+    h = hashlib.sha256()
+    h.update(struct.pack("<III", *a.shape))
+    h.update(dt.str.encode() + b"\0")
+    h.update(np.ascontiguousarray(a, dtype=dt).tobytes())
+    return h.hexdigest()
+
+
+def float_order(u):
+    """Bit di un float letti come intero con segno, con i bit di valore invertiti nei negativi: l'ordine degli interi
+    diventa quello dei float e valori vicini restano vicini. Applicata due volte restituisce l'originale."""
+    s = u.view(np.dtype(f"i{u.dtype.itemsize}"))
+    return (s ^ ((s >> (8 * u.dtype.itemsize - 1)) & np.iinfo(s.dtype).max)).view(u.dtype)
+
+
+def planes_forward(a):
+    """Trasformazione prima di OpenZL per i TIFF: i C piani (H, W) uno sotto l'altro come interi senza segno della
+    stessa larghezza (i float passano da float_order), differenza con la riga precedente, zigzag. Tutto modulo 2^bit."""
+    n = a.dtype.itemsize
+    u = np.ascontiguousarray(a.transpose(2, 0, 1)).view(np.dtype(f"u{n}"))
+    if a.dtype.kind == "f":
+        u = float_order(u)
+    p = u.reshape(-1, u.shape[-1])
+    d = np.diff(p, axis=0, prepend=np.zeros((1, p.shape[1]), p.dtype)).view(np.dtype(f"i{n}"))
+    return ((d << 1) ^ (d >> (8 * n - 1))).view(p.dtype)
+
+
+def planes_inverse(z, shape, dtype):
+    """z: (C*H, W) senza segno; ritorna l'array (H, W, C) di tipo dtype."""
+    H, W, C = shape
+    d = (z >> 1) ^ -(z & 1)                                  # zigzag inverso
+    p = np.cumsum(d, axis=0, dtype=z.dtype)                  # somma cumulativa modulo 2^bit
+    if dtype.kind == "f":
+        p = float_order(p)
+    return np.ascontiguousarray(p.reshape(C, H, W).transpose(1, 2, 0)).view(dtype)
+
+
+def encode_tiff_payload(img, td):
+    n = img.dtype.itemsize
+    src, zl = os.path.join(td, "a.bin"), os.path.join(td, "a.zl")
+    planes_forward(img).astype(np.dtype(f"u{n}").newbyteorder("<")).tofile(src)
+    run_zli(["compress", "-p", TIFF_PROFILES[n], "-l", str(OPENZL_LEVEL), "-f", src, "-o", zl])
+    with open(zl, "rb") as f:
+        fv = struct.unpack("<I", f.read(4))[0] - ZL_MAGIC_BASE
+    tr = "planes/float-order/row-delta/zigzag" if img.dtype.kind == "f" else "planes/row-delta/zigzag"
+    return zl, {"file": "image.zl", "codec": "openzl", "codec_version": zli_info()["version"],
+                "openzl_format_version": fv if 0 <= fv < 256 else None, "level": OPENZL_LEVEL,
+                "profile": TIFF_PROFILES[n], "layout": "planes", "shape": list(img.shape),
+                "dtype": img.dtype.newbyteorder("<").str, "transform": tr}
+
+
+def decode_tiff_payload(z, P, td):
+    if P.get("codec") != "openzl" or P.get("layout") != "planes":
+        raise ValueError(f"payload TIFF sconosciuto nell'archivio: {P.get('codec')}/{P.get('layout')}")
+    zl, out = os.path.join(td, "a.zl"), os.path.join(td, "a.bin")
+    with open(zl, "wb") as f:
+        f.write(z.read(P["file"]))
+    try:
+        run_zli(["decompress", "-f", zl, "-o", out])
+    except RuntimeError as e:
+        raise RuntimeError(f"{e} (archivio creato con OpenZL {P.get('codec_version')}, formato frame "
+                           f"{P.get('openzl_format_version')}; zli in uso: {zli_info()['version']})") from None
+    H, W, C = P["shape"]
+    dtype = np.dtype(P["dtype"]).newbyteorder("=")
+    a = np.fromfile(out, dtype=np.dtype(f"u{dtype.itemsize}").newbyteorder("<"))
+    if a.size != H * W * C:
+        raise RuntimeError(f"OpenZL ha prodotto {a.size} valori invece di {H * W * C}")
+    return planes_inverse(a.astype(a.dtype.newbyteorder("=")).reshape(C * H, W), (H, W, C), dtype)
+
+
+def _tiff_header(f):
+    """(ordine dei byte '<' o '>', BigTIFF, posizione del primo IFD)."""
+    f.seek(0)
+    head = f.read(16)
+    if head[:2] not in (b"II", b"MM"):
+        raise ValueError("non e' un file TIFF")
+    bo = "<" if head[:2] == b"II" else ">"
+    big = struct.unpack(bo + "H", head[2:4])[0] == 43
+    return bo, big, struct.unpack(bo + "Q", head[8:16])[0] if big else struct.unpack(bo + "I", head[4:8])[0]
+
+
+def _tiff_ifd(f, off, bo, big):
+    """Voci di un IFD: [(codice, tipo, conteggio, byte del valore nell'ordine del file o None se il tipo e' ignoto)]."""
+    O, esz = ("Q", 20) if big else ("I", 12)
+    f.seek(off)
+    n = struct.unpack(bo + ("Q" if big else "H"), f.read(8 if big else 2))[0]
+    raw = f.read(n * esz)
+    out = []
+    for i in range(n):
+        e = raw[i * esz:(i + 1) * esz]
+        code, typ, count = struct.unpack(bo + "HH" + O, e[:4 + struct.calcsize(O)])
+        field = e[4 + struct.calcsize(O):]
+        if typ not in TIFF_TYPE_SIZES:
+            out.append((code, typ, count, None)); continue
+        size = TIFF_TYPE_SIZES[typ] * count
+        if size <= len(field):
+            val = field[:size]
+        else:
+            f.seek(struct.unpack(bo + O, field)[0]); val = f.read(size)
+        out.append((code, typ, count, val))
+    return out
+
+
+def tiff_tag_tree(path):
+    """Tag dell'immagine principale da riportare nel TIFF ripristinato, byte per byte nell'ordine dei byte del file,
+    con gli IFD EXIF, GPS e Interoperability: {"byteorder", "tags": [{code, type, count, b64}], "sub": {codice: nodo}}.
+    Esclusi i tag di struttura (TIFF_STRUCT_CODES), che write_tiff riscrive."""
+    with open(path, "rb") as f:
+        bo, big, first = _tiff_header(f)
+
+        def node(off, depth):
+            tags, sub = [], {}
+            for code, typ, count, val in _tiff_ifd(f, off, bo, big):
+                if val is None or (depth == 0 and code in TIFF_STRUCT_CODES):
+                    continue
+                if code in TIFF_IFD_POINTERS and depth < 2:
+                    p = struct.unpack(bo + ("Q" if len(val) == 8 else "I"), val[:8 if len(val) == 8 else 4])[0]
+                    sub[str(code)] = node(p, depth + 1)
+                else:
+                    tags.append({"code": code, "type": typ, "count": count, "b64": base64.b64encode(val).decode()})
+            return {"tags": tags, "sub": sub}
+
+        return dict(byteorder=bo, **node(first, 0))
+
+
+def tiff_orientation(tree):
+    t = next((t for t in tree.get("tags", []) if t["code"] == 274 and t["type"] == 3), None)
+    return struct.unpack(tree["byteorder"] + "H", base64.b64decode(t["b64"])[:2])[0] if t else 1
+
+
+def write_tiff(path, img, photometric, tree):
+    """TIFF non compresso (strisce da circa 1 MB) nell'ordine dei byte dell'originale: tag di struttura riscritti, tutti
+    gli altri tag dell'immagine principale e gli IFD EXIF/GPS/Interoperability copiati byte per byte. BigTIFF solo se
+    il file supererebbe i 4 GB o se un tag usa i tipi a 64 bit."""
+    bo = tree.get("byteorder", "<")
+    H, W, C = img.shape
+    data = np.ascontiguousarray(img, dtype=img.dtype.newbyteorder(bo))
+    rps = max(1, min(H, (1 << 20) // (W * C * img.dtype.itemsize)))
+
+    def walk(node):
+        yield from node["tags"]
+        for s in node["sub"].values():
+            yield from walk(s)
+    tags = list(walk(tree))
+    big = (data.nbytes + sum(len(t["b64"]) for t in tags) + 16 * (H // rps + 1) + (1 << 16) > 0xFFFFFFFF
+           or any(t["type"] in (16, 17, 18) for t in tags))
+    O, osz, LT = ("Q", 8, 16) if big else ("I", 4, 4)
+    pk = lambda typ, vals: struct.pack(f"{bo}{len(vals)}{ {3: 'H', 4: 'I', 16: 'Q'}[typ] }", *vals)
+
+    with open(path, "wb") as f:
+        f.write((b"II" if bo == "<" else b"MM") + (struct.pack(bo + "HHHQ", 43, 8, 0, 0) if big else struct.pack(bo + "HI", 42, 0)))
+        offsets, counts = [], []
+        for r0 in range(0, H, rps):
+            b = data[r0:r0 + rps].tobytes()
+            offsets.append(f.tell()); counts.append(len(b)); f.write(b)
+
+        def write_ifd(entries):
+            if f.tell() % 2:
+                f.write(b"\0")
+            off = f.tell()
+            entries.sort(key=lambda e: e[0])
+            pos = off + (8 if big else 2) + len(entries) * (4 + 2 * osz) + osz
+            body, extra = [], b""
+            for code, typ, count, val in entries:
+                if len(val) <= osz:
+                    field = val.ljust(osz, b"\0")
+                else:
+                    extra += b"\0" * ((pos + len(extra)) % 2)
+                    field = struct.pack(bo + O, pos + len(extra)); extra += val
+                body.append(struct.pack(bo + "HH" + O, code, typ, count) + field)
+            f.write(struct.pack(bo + ("Q" if big else "H"), len(entries)) + b"".join(body) + struct.pack(bo + O, 0) + extra)
+            return off
+
+        def write_node(node, more=()):
+            entries = [(t["code"], t["type"], t["count"], base64.b64decode(t["b64"])) for t in node["tags"]] + list(more)
+            for code, s in node["sub"].items():
+                entries.append((int(code), 18 if big else 4, 1, pk(16 if big else 4, [write_node(s)])))
+            return write_ifd(entries)
+
+        bits, sf = 8 * img.dtype.itemsize, {"u": 1, "i": 2, "f": 3}[img.dtype.kind]
+        ifd0 = write_node(tree, [
+            (256, 4, 1, pk(4, [W])), (257, 4, 1, pk(4, [H])), (258, 3, C, pk(3, [bits] * C)), (259, 3, 1, pk(3, [1])),
+            (262, 3, 1, pk(3, [photometric])), (273, LT, len(offsets), pk(LT, offsets)), (277, 3, 1, pk(3, [C])),
+            (278, 4, 1, pk(4, [rps])), (279, LT, len(counts), pk(LT, counts)), (284, 3, 1, pk(3, [1])),
+            (339, 3, C, pk(3, [sf] * C))])
+        f.seek(8 if big else 4)
+        f.write(struct.pack(bo + O, ifd0))
+
+
+def tiff_preview(img, photometric=1, orientation=1, edge=THUMB_EDGE):
+    """Anteprima RGB (PIL) dei pixel di un TIFF. Interi senza segno sull'intera scala, float e interi con segno tra lo
+    0,05 e il 99,95 percentile; dati lineari scuri (mediana sotto il 10 %, es. stack astronomici) stirati in automatico
+    come la STF di PixInsight (mediana al 25 %). Ruotata secondo Orientation."""
+    from PIL import Image
+    H, W, C = img.shape
+    edge = edge or max(H, W)                                 # None: piena risoluzione
+    s = max(1, max(H, W) // (2 * edge))
+    a = img[::s, ::s].astype(np.float64)
+    if img.dtype.kind == "u":
+        a /= np.iinfo(img.dtype).max
+    else:
+        fin = a[np.isfinite(a)]
+        lo, hi = np.percentile(fin, (0.05, 99.95)) if fin.size else (0.0, 1.0)
+        a = (np.nan_to_num(a, nan=lo, posinf=hi, neginf=lo) - lo) / (hi - lo if hi > lo else 1.0)
+    a = np.clip(a, 0, 1)
+    if photometric == 0:                                     # MinIsWhite: 0 e' il bianco
+        a = 1 - a
+    med = float(np.median(a))
+    if med < 0.1:
+        c0 = max(0.0, med - 2.8 * 1.4826 * float(np.median(np.abs(a - med))))
+        a = np.clip((a - c0) / (1 - c0), 0, 1)
+        x = (med - c0) / (1 - c0)
+        if 0 < x < 1:                                        # funzione dei mezzitoni con MTF(x) = 0,25
+            m = x * 0.75 / (x * 0.5 + 0.25)
+            a = (m - 1) * a / ((2 * m - 1) * a - m)
+    a8 = (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)
+    im = Image.fromarray(a8[:, :, 0], "L").convert("RGB") if C == 1 else Image.fromarray(a8, "RGB")
+    T = Image.Transpose
+    rot = {2: T.FLIP_LEFT_RIGHT, 3: T.ROTATE_180, 4: T.FLIP_TOP_BOTTOM, 5: T.TRANSPOSE, 6: T.ROTATE_270,
+           7: T.TRANSVERSE, 8: T.ROTATE_90}
+    if orientation in rot:
+        im = im.transpose(rot[orientation])
+    im.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    return im
+
+
+def tiff_source_preview(path, edge=THUMB_EDGE):
+    img, ph = read_tiff_image(path)
+    return tiff_preview(img, ph, tiff_orientation(tiff_tag_tree(path)), edge)
+
+
 # ------------------------------------------------------------- archive
 def _noreport(event, **kw):
     pass
@@ -856,7 +1145,24 @@ def stage(report, name):
     report("stage", stage=name)
 
 
+def write_zip(tmp, manifest, meta, blobs, extra, comp):
+    """Scrive l'archivio: manifesto, metadati, blocchi verbatim, voci JSON aggiuntive {nome: oggetto}, payload, README."""
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
+        z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
+        for name, b in blobs.items():
+            z.writestr("metadata_blobs/" + name, b)
+        for name, obj in extra.items():
+            z.writestr(name, json.dumps(obj, ensure_ascii=False))
+        z.write(comp, manifest["payload"]["file"])
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
+        if os.path.exists(src):
+            z.write(src, "LEGGIMI_rawarch.md")
+
+
 def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport):
+    if is_tiff_source(path):
+        return archive_tiff(path, outdir, mode, jobs, verify, codec, thumb, report)
     import rawpy
     t0 = datetime.datetime.now()
     st = os.stat(path)
@@ -886,14 +1192,14 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     vis = (int(s.top_margin), int(s.left_margin), int(s.height), int(s.width))
     H0, W0 = raw.shape
     software = {"rawarch": __version__, "libraw": libraw, "rawpy": rawpy.__version__, "numpy": np.__version__,
-                "rawarch_format": FORMAT_VERSION}
+                "rawarch_format": RAW_FORMAT_VERSION}
     if codec == "licmt":
         software.update(licmt=licmt_info()["version"], lict_bitstream=licmt_info()["bitstream"])
     else:
         software.update(zli=zli_info()["version"])
     manifest = {
         # sempre formato 2, anche lossless: rawarch 1.0.x lo rifiuta invece di decodificarlo male
-        "format": FORMAT, "format_version": FORMAT_VERSION, "mode": mode,
+        "format": FORMAT, "format_version": RAW_FORMAT_VERSION, "mode": mode,
         "original": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
                      "sha256": sha256_file(path)},
         "raw": {"shape": [H0, W0], "visible_top_left_h_w": list(vis), "cfa_pattern": pattern, "cfa_repeat": [n, n],
@@ -942,18 +1248,8 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
             stage(report, "encode")
             comp, manifest["payload"] = encode_payload(payload, codec, payload_layout(codec, n), jobs, td)
             stage(report, "write")
-            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
-                z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
-                z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
-                for name, b in blobs.items():
-                    z.writestr("metadata_blobs/" + name, b)
-                dngt = extract_dng_tags(path)
-                if dngt is not None:
-                    z.writestr("dng_tags.json", json.dumps(dngt, ensure_ascii=False))
-                z.write(comp, manifest["payload"]["file"])
-                src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
-                if os.path.exists(src):
-                    z.write(src, "LEGGIMI_rawarch.md")
+            dngt = extract_dng_tags(path)
+            write_zip(tmp, manifest, meta, blobs, {"dng_tags.json": dngt} if dngt is not None else {}, comp)
             if verify:
                 stage(report, "verify")
                 verify_one(tmp, jobs, quiet=True)
@@ -971,6 +1267,66 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     return out, st.st_size, os.path.getsize(out), dt, manifest.get("lossy", {}).get("added_error_sigma")
 
 
+def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport):
+    """Archivio di formato 3 di un TIFF: sempre lossless, sempre OpenZL (una richiesta diversa viene registrata come
+    fallback, o segnalata per il codec)."""
+    import tifffile
+    t0 = datetime.datetime.now()
+    st = os.stat(path)
+    stage(report, "read")
+    img, photometric = read_tiff_image(path)
+    meta, blobs, core = extract_metadata(path)
+    tree = tiff_tag_tree(path)
+    thumb_img = None
+    if thumb:
+        stage(report, "thumbnail")
+        try:
+            thumb_img = tiff_preview(img, photometric, tiff_orientation(tree))
+        except Exception as e:
+            report("warning", message=f"miniatura non generata: {e}")
+    if codec != "openzl":
+        report("warning", message=f"i TIFF si comprimono solo con openzl: usato openzl invece di {codec}")
+    manifest = {
+        "format": FORMAT, "format_version": TIFF_FORMAT_VERSION, "mode": "lossless", "source": "tiff",
+        "original": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
+                     "sha256": sha256_file(path)},
+        "image": {"shape": list(img.shape), "dtype": img.dtype.newbyteorder("<").str, "photometric": photometric,
+                  "sha256_pixels": sha256_image(img)},
+        "core_exif": core,
+        "software": {"rawarch": __version__, "tifffile": tifffile.__version__, "numpy": np.__version__,
+                     "zli": zli_info()["version"], "rawarch_format": TIFF_FORMAT_VERSION},
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    if mode != "lossless":
+        reason = "le modalita' con perdita valgono solo per i RAW"
+        manifest["fallback"] = {"requested_mode": mode, "reason": reason}
+        report("warning", message=f"{reason}: archiviato in lossless invece di {mode}")
+    os.makedirs(outdir, exist_ok=True)
+    out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
+    tmp = out + ".partial"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            stage(report, "encode")
+            comp, manifest["payload"] = encode_tiff_payload(img, td)
+            stage(report, "write")
+            write_zip(tmp, manifest, meta, blobs, {"tiff_tags.json": tree}, comp)
+        if verify:
+            stage(report, "verify")
+            verify_one(tmp, jobs, quiet=True)
+        os.replace(tmp, out)
+    except Cancelled:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    if thumb_img is not None:
+        try:
+            write_thumbnail(thumb_img, out + ".jpg", manifest, os.path.basename(out))
+        except Exception as e:
+            report("warning", message=f"miniatura non scritta: {e}")
+    dt = (datetime.datetime.now() - t0).total_seconds()
+    return out, st.st_size, os.path.getsize(out), dt, None
+
+
 # -------------------------------------------------------- decode/verify
 def read_manifest(path):
     with zipfile.ZipFile(path) as z:
@@ -982,6 +1338,15 @@ def decode_archive(path, jobs):
         man = json.loads(z.read("manifest.json"))
         if man.get("format") != FORMAT or man.get("format_version", 99) > FORMAT_VERSION:
             raise ValueError("archivio non riconosciuto o di versione piu' recente")
+        if man.get("source", "raw") != "raw":
+            if man.get("source") != "tiff" or man["format_version"] < 3:
+                raise ValueError(f"origine sconosciuta nell'archivio: {man.get('source')}")
+            with tempfile.TemporaryDirectory() as td:
+                img = decode_tiff_payload(z, man["payload"], td)
+            meta = dict(json.loads(z.read("metadata.json")), __tiff_tags__=json.loads(z.read("tiff_tags.json")))
+            if sha256_image(img) != man["image"]["sha256_pixels"]:
+                raise RuntimeError("VERIFICA FALLITA: i pixel decodificati non corrispondono all'impronta salvata")
+            return man, meta, {}, img
         if man["format_version"] >= 2 and man["mode"] != "lossless" and "transform" not in man.get("lossy", {}):
             raise ValueError("archivio di formato 2 senza lossy.transform: manifesto non valido")
         inverse = lossy_inverse_for(man["lossy"]) if man["mode"] != "lossless" else None
@@ -1086,7 +1451,10 @@ def write_dng(path_noext, man, meta, blobs, raw, report=_noreport):
     w.convert(img, filename=path_noext)
 
 
-def dng_name(man):
+def restored_name(man):
+    """RAW: nome dell'originale con estensione .dng; TIFF: il nome dell'originale."""
+    if man.get("source") == "tiff":
+        return man["original"]["name"]
     return os.path.splitext(man["original"]["name"])[0] + ".dng"
 
 
@@ -1095,10 +1463,14 @@ def restore_one(path, outdir, jobs, report=_noreport):
     man, meta, blobs, raw = decode_archive(path, jobs)
     stage(report, "write")
     os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, dng_name(man))
-    tmp = out[:-4] + ".partial.dng"                          # nome definitivo solo a DNG completo
+    out = os.path.join(outdir, restored_name(man))
+    stem, ext = os.path.splitext(out)
+    tmp = stem + ".partial" + ext                            # nome definitivo solo a file completo
     try:
-        write_dng(tmp[:-4], man, meta, blobs, raw, report)
+        if man.get("source") == "tiff":
+            write_tiff(tmp, raw, man["image"]["photometric"], meta["__tiff_tags__"])
+        else:
+            write_dng(tmp[:-4], man, meta, blobs, raw, report)   # pidng aggiunge .dng
         os.replace(tmp, out)
     finally:
         if os.path.exists(tmp):
@@ -1201,7 +1573,7 @@ def _control_loop():
 
 def cmd_archive(args, rep):
     plan = []
-    for f in expand(args.inputs, RAW_EXT, not args.no_recursive, args.out):
+    for f in expand(args.inputs, INPUT_EXT, not args.no_recursive, args.out):
         od = out_dir_for(f, args.inputs, args.out, args.keep_tree)
         plan.append((f, od, os.path.join(od, os.path.splitext(os.path.basename(f))[0] + ".rawa")))
     clash = clashes([(f, out) for f, _, out in plan])
@@ -1209,6 +1581,8 @@ def cmd_archive(args, rep):
         rep.fatal("stesso archivio di destinazione per " + "; ".join(", ".join(g) for g in clash)
                   + ". Usa --keep-tree o rinomina i file: nessun file elaborato.")
         return 2
+    if any(is_tiff_source(f) for f, _, _ in plan):
+        zli_info()                                           # i TIFF richiedono zli anche con --codec licmt
     sizes = [os.path.getsize(f) for f, _, _ in plan]
     rep.event("start", cmd="archive", total=len(plan), bytes=sum(sizes), codec=args.codec, mode=args.mode)
     tot_in = tot_out = ok = fails = skipped = 0
@@ -1268,14 +1642,14 @@ def cmd_restore(args, rep):
     plan = []
     for f in expand(args.inputs, {".rawa"}, not args.no_recursive, args.out):
         try:
-            name = dng_name(read_manifest(f))
+            name = restored_name(read_manifest(f))
         except Exception:
             name = os.path.splitext(os.path.basename(f))[0] + ".dng"   # l'errore emergera' alla decodifica
         od = out_dir_for(f, args.inputs, args.out, args.keep_tree)
         plan.append((f, od, os.path.join(od, name)))
     clash = clashes([(f, out) for f, _, out in plan])
     if clash:
-        rep.fatal("stesso DNG di destinazione per " + "; ".join(", ".join(g) for g in clash)
+        rep.fatal("stesso file di destinazione per " + "; ".join(", ".join(g) for g in clash)
                   + ". Usa --keep-tree: nessun file elaborato.")
         return 2
     sizes = [os.path.getsize(f) for f, _, _ in plan]
@@ -1341,18 +1715,20 @@ def main():
     for s in (sys.stdout, sys.stderr):                       # mai un crash per un carattere non stampabile
         if s is not None and hasattr(s, "reconfigure"):
             s.reconfigure(errors="replace")
-    ap = argparse.ArgumentParser(description="Archiviazione compatta di RAW con ripristino in DNG")
+    ap = argparse.ArgumentParser(description="Archiviazione compatta di RAW (ripristino in DNG) e TIFF (lossless)")
     ap.add_argument("--version", action="version",
                     version=f"rawarch {__version__} (formati archivio 1-{FORMAT_VERSION})")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("archive"); a.add_argument("inputs", nargs="+"); a.add_argument("-o", "--out", required=True)
-    a.add_argument("--mode", choices=list(MODES), default="lossless")
+    a.add_argument("--mode", choices=list(MODES), default="lossless",
+                   help="q025/q050 solo per i RAW: i TIFF sono sempre lossless")
     a.add_argument("--codec", choices=CODECS, default=CODECS[0],
-                   help="openzl: veloce, richiede zli (predefinito); licmt: compressione massima, lento, sperimentale")
+                   help="openzl: veloce, richiede zli (predefinito); licmt: compressione massima, lento, sperimentale, "
+                        "solo RAW (i TIFF usano sempre openzl)")
     a.add_argument("--no-verify", action="store_true", help="salta la verifica (SCONSIGLIATO)")
     a.add_argument("--thumbs", action="store_true", help="scrive accanto a ogni archivio una miniatura NOME.rawa.jpg")
     a.add_argument("--delete-originals", action="store_true",
-                   help="sposta nel cestino ogni RAW dopo che il suo archivio e' stato verificato")
+                   help="sposta nel cestino ogni originale dopo che il suo archivio e' stato verificato")
     r = sub.add_parser("restore"); r.add_argument("inputs", nargs="+"); r.add_argument("-o", "--out", required=True)
     v = sub.add_parser("verify"); v.add_argument("inputs", nargs="+")
     i = sub.add_parser("info"); i.add_argument("archive")

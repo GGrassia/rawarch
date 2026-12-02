@@ -11,7 +11,11 @@ Builds small synthetic DNGs with realistic sensor noise, then:
   - dark (astro-like) scene: added error per level band within the limits, both codecs;
   - X-Trans (6x6) DNG: lossless round trip, noise model, lossy limits, restored CFA pattern; CFA check;
   - thumbnail sidecar (.rawa.jpg) with date and archive reference;
-  - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel.
+  - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel;
+  - TIFF sources (format 3, OpenZL only): 8/16/32/64-bit integer and float, grey and RGB, compressed, tiled,
+    planar, big-endian, BigTIFF: identical pixels and tags after restore; EXIF/GPS/Interoperability IFDs, ICC and XMP
+    copied byte for byte (little- and big-endian); refusals (alpha, pages, CMYK, palette, Photoshop layers); lossy
+    request recorded as fallback; mixed RAW + TIFF folder from the CLI.
 Runs in about a minute.
 """
 import itertools, json, os, shutil, subprocess, sys, tempfile
@@ -400,12 +404,224 @@ def test_cancel(td, src):
           f"exit {p.returncode}, left {left}")
 
 
+def tiff_with_exif(path, bo, h=90, w=140):
+    """uint16 RGB TIFF written by hand (independent of rawarch.write_tiff), with Orientation 6, an ICC profile, XMP and
+    EXIF (with an Interoperability IFD) and GPS IFDs. Returns the pixels."""
+    import struct
+    rng = np.random.default_rng(21)
+    img = rng.integers(0, 65536, (h, w, 3), dtype=np.uint16)
+    data = img.astype(np.dtype("u2").newbyteorder(bo)).tobytes()
+    P = lambda fmt, *v: struct.pack(bo + fmt, *v)
+    out = bytearray((b"II" if bo == "<" else b"MM") + P("HI", 42, 0))
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1}
+
+    def ifd(entries):                                     # entries: (code, type, count, value bytes)
+        if len(out) % 2:
+            out.append(0)
+        off = len(out)
+        pos = off + 2 + 12 * len(entries) + 4
+        body, extra = b"", b""
+        for code, typ, count, val in sorted(entries):
+            assert len(val) == sizes[typ] * count
+            if len(val) <= 4:
+                field = val.ljust(4, b"\0")
+            else:
+                extra += b"\0" * ((pos + len(extra)) % 2)
+                field = P("I", pos + len(extra)); extra += val
+            body += P("HHI", code, typ, count) + field
+        out.extend(P("H", len(entries)) + body + P("I", 0) + extra)
+        return off
+
+    asc = lambda s: (2, len(s) + 1, s.encode() + b"\0")
+    interop = ifd([(1, *asc("R98"))])
+    exif = ifd([(36867, *asc("2021:07:08 09:10:11")), (33434, 5, 1, P("II", 1, 250)), (34855, 3, 1, P("H", 400)),
+                (40965, 4, 1, P("I", interop))])
+    gps = ifd([(1, *asc("N")), (2, 5, 3, P("6I", 45, 1, 30, 1, 1250, 100))])
+    strip = len(out); out.extend(data)
+    icc, xmp = bytes(range(256)) * 2, '<x:xmpmeta xmlns:x="adobe:ns:meta/">città</x:xmpmeta>'.encode()
+    ifd0 = ifd([(256, 4, 1, P("I", w)), (257, 4, 1, P("I", h)), (258, 3, 3, P("3H", 16, 16, 16)), (259, 3, 1, P("H", 1)),
+                (262, 3, 1, P("H", 2)), (271, *asc("Nikon")), (272, *asc("Coolscan 5000")), (273, 4, 1, P("I", strip)),
+                (274, 3, 1, P("H", 6)), (277, 3, 1, P("H", 3)), (278, 4, 1, P("I", h)), (279, 4, 1, P("I", len(data))),
+                (284, 3, 1, P("H", 1)), (305, *asc("scanner")), (700, 1, len(xmp), xmp), (34675, 7, len(icc), icc),
+                (34665, 4, 1, P("I", exif)), (34853, 4, 1, P("I", gps))])
+    out[4:8] = P("I", ifd0)
+    with open(path, "wb") as f:
+        f.write(out)
+    return img
+
+
+def tiff_tags(path):
+    """Every tag of the first page except the file structure, as comparable values (tifffile, not rawarch). tifffile
+    gives the Interoperability IFD inside EXIF as its file offset, which changes on rewrite: left out (Pillow checks it)."""
+    import tifffile
+    norm = lambda v: v.tolist() if isinstance(v, np.ndarray) else \
+        {k: norm(x) for k, x in v.items() if k != "InteroperabilityTag"} if isinstance(v, dict) else v
+    with tifffile.TiffFile(path) as tf:
+        return {t.name: norm(t.value) for t in tf.pages[0].tags if t.code not in rawarch.TIFF_STRUCT_CODES}, tf.byteorder
+
+
+def test_tiff_transform():
+    """planes_forward / planes_inverse: bit-exact for every sample width, including float specials."""
+    rng = np.random.default_rng(3)
+    ok = True
+    specials = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 5e-324, -5e-324, 1e308, -1e308, 1.0, -1.0])
+    for dt in ("u1", "u2", "i2", "u4", "i4", "f2", "f4", "f8", "u8"):
+        dt = np.dtype(dt)
+        for shape in ((1, 1, 1), (7, 5, 3), (64, 33, 1)):
+            if dt.kind == "f":
+                with np.errstate(over="ignore"):                         # 1e308 -> inf in float16/32: wanted
+                    a = np.concatenate([specials.astype(dt), rng.normal(0, 1e3, np.prod(shape)).astype(dt)])[:np.prod(shape)]
+                bits = rng.integers(0, 256, np.prod(shape) * dt.itemsize, dtype=np.uint8).view(dt)  # any bit pattern, NaN payloads too
+                cands = (a.reshape(shape), bits.reshape(shape))
+            else:
+                info = np.iinfo(dt)
+                cands = (rng.integers(info.min, info.max, shape, dtype=dt, endpoint=True), np.full(shape, info.max, dt),
+                         np.full(shape, info.min, dt))
+            for a in cands:
+                z = rawarch.planes_forward(a)
+                back = rawarch.planes_inverse(z, a.shape, dt)
+                ok &= z.dtype == np.dtype(f"u{dt.itemsize}") and back.dtype == dt and back.tobytes() == a.tobytes()
+    check("TIFF transform round trip (8-64 bit, signed, float specials and NaN payloads)", ok)
+
+
+def test_tiff(td):
+    import tifffile
+    from PIL import Image
+    d = os.path.join(td, "tiff"); os.makedirs(d)
+    rng = np.random.default_rng(9)
+    yy, xx = np.mgrid[0:301, 0:457]
+    smooth = (0.2 + 0.6 * (xx / 457) * (0.5 + 0.5 * np.sin(yy / 17.0) ** 2))[..., None] * [0.9, 1.0, 0.7]
+    photo = np.clip(smooth + rng.normal(0, 0.004, smooth.shape), 0, 1)
+    sky = 0.02 + 0.01 * xx / 457 + rng.normal(0, 0.0015, xx.shape)
+    sky[150:153, 200:203] = 0.8
+    cases = {
+        "u8_gray.tif": dict(data=(photo[..., 1] * 255).round().astype(np.uint8)),
+        "u16_rgb_lzw.tif": dict(data=(photo * 65535).round().astype(np.uint16), compression="lzw", predictor=2),
+        "u16_rgb_be.tiff": dict(data=(photo * 65535).round().astype(np.uint16), byteorder=">"),
+        "f32_rgb_planar.tif": dict(data=(smooth * sky[..., None]).astype(np.float32).transpose(2, 0, 1),
+                                   planarconfig="separate", photometric="rgb"),
+        "f32_gray_nan.tif": dict(data=np.where(sky > 0.5, np.nan, sky - 0.025).astype(np.float32)),
+        "f64_gray_be.tif": dict(data=sky, byteorder=">"),
+        "i16_gray.tif": dict(data=((sky - 0.02) * 30000).astype(np.int16)),
+        "u32_gray_zlib.tif": dict(data=(sky * 4e9).astype(np.uint32), compression="zlib"),
+        "u16_bigtiff.tif": dict(data=(photo * 65535).astype(np.uint16), bigtiff=True),
+        "u8_rgb_tiled_jpeg.tif": dict(data=(photo * 255).astype(np.uint8), tile=(64, 64), compression="jpeg"),
+        "u16_minwhite.tif": dict(data=(photo[..., 0] * 65535).astype(np.uint16), photometric="miniswhite"),
+    }
+    for name, kw in cases.items():
+        data = kw.pop("data")
+        tifffile.imwrite(os.path.join(d, name), data, metadata=None, software="rawarch test", resolution=(300, 300),
+                         description="test", **kw)
+    exif_src = {"exif_le.tif": tiff_with_exif(os.path.join(d, "exif_le.tif"), "<"),
+                "exif_be.tif": tiff_with_exif(os.path.join(d, "exif_be.tif"), ">")}
+    arc, res = os.path.join(d, "arc"), os.path.join(d, "res")
+    for name in list(cases) + list(exif_src):
+        src = os.path.join(d, name)
+        warnings = []
+        out, si, so, dt, err = rawarch.archive_one(src, arc, "lossless", 2, True, "openzl", thumb=True,
+                                                   report=lambda ev, **kw: ev == "warning" and warnings.append(kw))
+        man = rawarch.verify_one(out, 2, quiet=True)
+        back, _ = rawarch.restore_one(out, res, 2)
+        with tifffile.TiffFile(src) as t1, tifffile.TiffFile(back) as t2:
+            a, b = t1.pages[0].asarray(), t2.pages[0].asarray()
+            ph1 = int(t1.pages[0].photometric)
+            same_ph = (2 if ph1 == 6 else ph1) == int(t2.pages[0].photometric)   # JPEG YCbCr: decoded, restored RGB
+        (g1, bo1), (g2, bo2) = tiff_tags(src), tiff_tags(back)
+        a = a.transpose(1, 2, 0) if a.ndim == 3 and a.shape[0] == 3 and t1.pages[0].planarconfig == 2 else a
+        ok = a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes() and same_ph
+        ok &= repr(g1) == repr(g2) and bo1 == bo2 and not warnings and err is None
+        ok &= man["format_version"] == 3 and man["source"] == "tiff" and man["mode"] == "lossless"
+        ok &= man["payload"]["codec"] == "openzl" and man["payload"]["layout"] == "planes"
+        ok &= os.path.basename(back) == name and abs(os.path.getmtime(back) - os.path.getmtime(src)) < 2
+        ok &= os.path.exists(out + ".jpg") and not [f for f in os.listdir(res) if ".partial" in f]
+        if name in exif_src:
+            ok &= np.array_equal(b, exif_src[name])
+            ok &= g2.get("ExifTag", {}).get("DateTimeOriginal") == "2021:07:08 09:10:11" and g2["ExifTag"].get("ISOSpeedRatings") == 400
+            with Image.open(back) as im:                                 # Pillow: also follows the Interop IFD
+                ex = im.getexif().get_ifd(0x8769)
+                ok &= ex.get(0x9003) == "2021:07:08 09:10:11" and im.getexif().get_ifd(0xA005).get(1) == "R98"
+            ok &= g2.get("GPSTag", {}).get("GPSLatitudeRef") == "N" and g2.get("Orientation") == 6
+            ok &= g2.get("InterColorProfile") == bytes(range(256)) * 2 and "città".encode() in bytes(g2.get("XMP", b""))
+            with Image.open(out + ".jpg") as im:
+                ok &= im.size[1] > im.size[0]                            # Orientation 6: thumbnail rotated
+            ok &= man["core_exif"].get("Make") == "Nikon" and man["core_exif"].get("DateTimeOriginal") == "2021:07:08 09:10:11"
+        detail = f"{a.dtype}{'' if a.ndim == 2 else ' x' + str(a.shape[-1])}, tags {len(g2)}, {bo2}"
+        check(f"tiff {name:22s} {si/1e3:6.0f} -> {so/1e3:6.0f} kB", ok, detail)
+
+    # dark linear data: the thumbnail is stretched, not black
+    with Image.open(os.path.join(arc, "f32_rgb_planar.rawa.jpg")) as im:
+        med = float(np.median(np.asarray(im.convert("L"))))
+    check("tiff thumbnail of dark linear data stretched", 30 < med < 120, f"median {med:.0f}/255")
+
+    # refused, with a clear message
+    bad = {"alpha.tif": (dict(photometric="rgb", extrasamples=[2]), np.zeros((20, 30, 4), np.uint8), "canali extra"),
+           "pages.tif": (dict(photometric="rgb"), np.zeros((2, 20, 30, 3), np.uint8), "pagine"),
+           "cmyk.tif": (dict(photometric="separated"), np.zeros((20, 30, 4), np.uint8), "CMYK"),
+           "palette.tif": (dict(photometric="palette", colormap=np.zeros((3, 256), np.uint16)), np.zeros((20, 30), np.uint8), "Palette"),
+           "layers.tif": (dict(photometric="rgb", extratags=[(37724, 7, 64, b"Adobe Photoshop Document Data Block\0".ljust(64, b"\0"), True)]),
+                          np.zeros((20, 30, 3), np.uint8), "livelli"),
+           "layers_short.tif": (dict(photometric="rgb", extratags=[(37724, 7, 4, b"8BPS", True)]),   # tifffile drops it
+                                np.zeros((20, 30, 3), np.uint8), "livelli")}
+    ok, msgs = True, []
+    for name, (kw, data, word) in bad.items():
+        tifffile.imwrite(os.path.join(d, name), data, **kw)
+        try:
+            rawarch.archive_one(os.path.join(d, name), os.path.join(d, "bad"), "lossless", 2)
+            ok = False; msgs.append(f"{name} accepted")
+        except ValueError as e:
+            ok &= word in str(e); msgs.append(str(e))
+    ok &= not os.path.exists(os.path.join(d, "bad")) or not os.listdir(os.path.join(d, "bad"))
+    check("tiff refused: alpha, pages, CMYK, palette, Photoshop layers", ok, "" if ok else "; ".join(msgs))
+
+    # lossy and licmt requests: TIFF archived lossless with OpenZL, recorded and reported
+    warnings = []
+    out, *_ = rawarch.archive_one(os.path.join(d, "u8_gray.tif"), os.path.join(d, "fb"), "q050", 2, True, "licmt",
+                                  report=lambda ev, **kw: ev == "warning" and warnings.append(kw["message"]))
+    man = rawarch.read_manifest(out)
+    check("tiff: q050 and licmt requested -> lossless with openzl, fallback recorded",
+          man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q050" and man["payload"]["codec"] == "openzl"
+          and len(warnings) == 2, "; ".join(warnings))
+
+    # an archive of a format newer than this rawarch is refused
+    import zipfile
+    newer = os.path.join(d, "newer.rawa")
+    with zipfile.ZipFile(out) as zin, zipfile.ZipFile(newer, "w") as zout:
+        for n in zin.namelist():
+            v = zin.read(n)
+            if n == "manifest.json":
+                v = json.dumps(dict(json.loads(v), format_version=rawarch.FORMAT_VERSION + 1)).encode()
+            zout.writestr(n, v)
+    try:
+        rawarch.verify_one(newer, 2, quiet=True); refused = False
+    except ValueError as e:
+        refused = "versione piu' recente" in str(e)
+    check("archive of a newer format refused", refused)
+
+
+def test_cli_mixed(td, src):
+    """One folder with a RAW and a TIFF, --mode q050: the RAW lossy (format 2), the TIFF lossless (format 3)."""
+    import tifffile
+    d = os.path.join(td, "mixed"); os.makedirs(d)
+    shutil.copy2(src, os.path.join(d, "A.dng"))
+    tifffile.imwrite(os.path.join(d, "B.tif"), np.arange(120 * 80, dtype=np.uint16).reshape(120, 80))
+    code, ev, err = cli("archive", d, "-o", os.path.join(td, "mixed_arc"), "--mode", "q050")
+    done = {os.path.basename(e["path"]): e for e in ev if e["event"] == "done"}
+    ok = code == 0 and set(done) == {"A.dng", "B.tif"}
+    ok &= ok and done["A.dng"]["mode"] == "q050" and done["B.tif"]["mode"] == "lossless" and done["B.tif"]["fallback"]["requested_mode"] == "q050"
+    ma, mb = (rawarch.read_manifest(os.path.join(td, "mixed_arc", n)) for n in ("A.rawa", "B.rawa")) if ok else ({}, {})
+    ok &= ma.get("format_version") == 2 and mb.get("format_version") == 3
+    code, ev, _ = cli("restore", os.path.join(td, "mixed_arc"), "-o", os.path.join(td, "mixed_res"))
+    ok &= code == 0 and sorted(os.listdir(os.path.join(td, "mixed_res"))) == ["A.dng", "B.tif"]
+    check("cli: RAW + TIFF in one folder with --mode q050", ok, err.strip()[-300:] if not ok else "")
+
+
 def main():
     sys.stdout.reconfigure(errors="replace")              # messages with σ on a non-UTF-8 console
     codecs = [c for c in rawarch.CODECS if available(c)]
     with tempfile.TemporaryDirectory() as td:
         src, _ = synthetic_dng(os.path.join(td, "SYNTH_0001"))
         test_transform()
+        test_tiff_transform()
         test_lossy_transform()
         test_cfa_rejected(td)
         test_codecs(td, src, codecs)
@@ -415,6 +631,9 @@ def main():
             test_fallback(td, src, codecs[0])
             test_thumbnail(td, src, codecs[-1])
             test_cli(td, src, codecs[-1])
+        if "openzl" in codecs:
+            test_tiff(td)
+            test_cli_mixed(td, src)
         if "licmt" in codecs:
             test_cancel(td, src)
     fails = results.count(False) + (len(rawarch.CODECS) - len(codecs))

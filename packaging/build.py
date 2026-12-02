@@ -148,6 +148,8 @@ def build(licmt, zli, name):
         "--add-data", f"{os.path.join(PROJECT, 'CHANGELOG.md')}{sep}.",
         "--add-data", f"{os.path.join(PROJECT, 'rawarch_vendor', 'pidng', 'LICENSE')}{sep}rawarch_vendor/pidng",
         "--collect-submodules", "rawarch_vendor",
+        # tifffile loads imagecodecs lazily, and imagecodecs loads each codec extension on first use (LZW, JPEG...)
+        "--collect-submodules", "imagecodecs", "--hidden-import", "imagecodecs",
         "--hidden-import", "rawarch", "--hidden-import", "rawarch_gui",
         "--exclude-module", "tkinter", "--exclude-module", "matplotlib", "--exclude-module", "IPython",
     ]
@@ -217,6 +219,18 @@ def smoke_test(exe):
         if man["mode"] != "lossless" or man.get("fallback", {}).get("requested_mode") != "q050":
             fail(f"fallback to lossless did not happen: mode {man['mode']}, {r.stderr}")
         log("ok  fallback to lossless")
+        # TIFF sources: LZW and floating-point predictor need the bundled imagecodecs
+        import tifffile
+        rng = np.random.default_rng(4)
+        for name, data, kw in (("lzw16", rng.integers(0, 4096, (120, 160, 3), dtype=np.uint16), {"compression": "lzw", "predictor": 2}),
+                               ("float32", rng.normal(0.02, 0.003, (120, 160)).astype(np.float32), {"compression": "zlib", "predictor": 3})):
+            src = os.path.join(td, name + ".tif")
+            tifffile.imwrite(src, data, **kw)
+            cli("archive", src, "-o", os.path.join(td, "tif"), "--thumbs")
+            cli("restore", os.path.join(td, "tif", name + ".rawa"), "-o", os.path.join(td, "tif-back"))
+            if not np.array_equal(tifffile.imread(os.path.join(td, "tif-back", name + ".tif")), data):
+                fail(f"TIFF {name}: restored pixels differ from the original")
+            log(f"ok  tiff {name}")
     finally:
         shutil.rmtree(td, ignore_errors=True)
     # GUI: starts and keeps running (offscreen: nothing is shown); killed after a few seconds

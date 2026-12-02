@@ -1,6 +1,7 @@
 rawpy>=0.18
 numpy>=1.21
 tifffile>=2022.1
+imagecodecs>=2024.1          # TIFF compressi (LZW, JPEG, predittore float): tifffile da solo legge solo zlib
 Pillow>=9.0
 send2trash>=1.8
 # GUI only (rawarch_gui.py):

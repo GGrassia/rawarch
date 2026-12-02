@@ -1,12 +1,15 @@
-# rawarch archive format, versions 1 and 2 (`.rawa`)
+# rawarch archive format, versions 1, 2 and 3 (`.rawa`)
 
-| `format_version` | Written by | Readable by | Payload codec | Lossy transform | CFA |
-|---|---|---|---|---|---|
-| 1 | rawarch 1.0.0 – 1.0.2 | rawarch ≥ 1.0.0 | licmt (`raw.lict`) | `offset_v1` | Bayer 2×2 |
-| 2 | rawarch ≥ 1.1.0 (every archive, lossless included) | rawarch ≥ 1.1.0 | OpenZL (`raw.zl`, default) or licmt (`raw.lict`) | `anscombe_c1` | Bayer 2×2, X-Trans 6×6 |
+| `format_version` | Written by | Readable by | Source | Payload codec | Lossy transform | CFA |
+|---|---|---|---|---|---|---|
+| 1 | rawarch 1.0.0 – 1.0.2 | rawarch ≥ 1.0.0 | camera RAW | licmt (`raw.lict`) | `offset_v1` | Bayer 2×2 |
+| 2 | rawarch ≥ 1.1.0 (every RAW archive, lossless included) | rawarch ≥ 1.1.0 | camera RAW | OpenZL (`raw.zl`, default) or licmt (`raw.lict`) | `anscombe_c1` | Bayer 2×2, X-Trans 6×6 |
+| 3 | rawarch ≥ 1.2.0, TIFF sources only | rawarch ≥ 1.2.0 | TIFF | OpenZL (`image.zl`) | none (lossless only) | — |
 
-rawarch 1.0.x refuses format 2 archives ("archivio non riconosciuto o di versione piu' recente") instead of
-misreading them. rawarch ≥ 1.1.0 decodes format 1 exactly as 1.0.x did: a missing field always means the 1.0.x
+rawarch 1.2.0 still writes RAW archives as format 2, so rawarch 1.1.x reads them; only TIFF archives are format 3
+(section "TIFF sources" below). Every version refuses archives of a newer format
+("archivio non riconosciuto o di versione piu' recente") instead of misreading them: rawarch 1.0.x refuses
+formats 2 and 3, rawarch 1.1.x refuses format 3. rawarch ≥ 1.1.0 decodes format 1 exactly as 1.0.x did: a missing field always means the 1.0.x
 behaviour (`payload.codec` missing = licmt, `payload.layout` missing = `bayer2x2`, `lossy.transform` missing =
 `offset_v1` with the stored `o`). Existing archives are never rewritten.
 
@@ -123,9 +126,69 @@ Visible area only, 16-bit uncompressed. `CFARepeatPatternDim` [n, n] and an n²-
 when all channels are equal, else [6, 6] with 36. Colour matrix (D65) and `AsShotNeutral` from LibRaw, EXIF basics,
 the whole manifest and metadata in `DNGPrivateData`, and for DNG originals the tags in `dng_tags.json`.
 
+## TIFF sources (format 3)
+
+Scans, developed exports and astronomical stacks. Lossless only: the q modes rely on the noise model of a linear
+raw sensor. A q mode requested for a TIFF is recorded as `fallback` (`mode` is `lossless`), and the payload is always
+OpenZL, whatever `--codec` says.
+
+**Accepted:** one image per file (a single IFD, no SubIFDs), grey (`PhotometricInterpretation` 0 or 1, one sample) or
+RGB (2, three samples; JPEG-compressed YCbCr is decoded and stored as RGB), 8, 16, 32 or 64 bits per sample as
+unsigned or signed integers or IEEE floats, any compression tifffile and imagecodecs can decode, strips or tiles,
+chunky or planar, either byte order, classic TIFF or BigTIFF. **Refused** with an error: more than one IFD (pages,
+reduced-resolution images), SubIFDs (330), Photoshop layers (`ImageSourceData`, 37724), `ExtraSamples` (338: alpha,
+masks), palette, CMYK, Lab and other colour models, other bit depths. The checks on 330, 37724 and 338 read the IFD
+directly, not through tifffile, which drops tags it cannot parse.
+
+Entries: `manifest.json`, `metadata.json` (as for RAW: every tag tifffile reads, as JSON), `tiff_tags.json`, the
+payload `image.zl`, `LEGGIMI_rawarch.md`. No `metadata_blobs/`.
+
+**manifest.json:** `format_version` 3, `source`: `"tiff"`, `mode`: `"lossless"`, `original` (as for RAW), `image`:
+`shape` [H, W, C], `dtype` (numpy `dtype.str` of a sample, little-endian: `|u1`, `<u2`, `<i2`, `<u4`, `<f4`, `<f8`...),
+`photometric` (written to the restored file), `sha256_pixels`; `payload`: `file` (`image.zl`), `codec` (`openzl`),
+`codec_version`, `openzl_format_version`, `level` (22), `profile` (`u8`, `le-u16`, `le-u32` or `le-u64`: one sample
+per element), `layout` (`planes`), `shape` [H, W, C], `dtype` (as in `image`), `transform`
+(`planes/row-delta/zigzag`, or `planes/float-order/row-delta/zigzag` for floats); `fallback` (optional); `core_exif`;
+`software` (rawarch, tifffile, numpy, zli); `created`.
+
+**Pixel fingerprint (`sha256_pixels`):** SHA-256 over `struct.pack("<III", H, W, C)`, then `dtype` as ASCII followed by
+one zero byte, then the samples little-endian in row, column, channel order. Floats are compared bit for bit (NaN
+payloads, −0).
+
+**Payload transform**, with n = bytes per sample and all integer arithmetic modulo 2^(8n): the C planes (H × W) stacked
+vertically, channel 0 first, each sample read as an n-byte unsigned integer; for floats, `float_order` first: with s
+the same bits as a signed integer, `s XOR ((s >> (8n − 1)) AND (2^(8n−1) − 1))` (arithmetic shift), which orders the
+integers like the floats and is its own inverse. Then row delta over the whole stack (first row minus zeros), zigzag
+`(d << 1) XOR (d >> (8n − 1))` on the signed value, and `zli compress -p <profile> -l 22`.
+
+**Decoding:** `zli decompress` gives H·W·C little-endian n-byte values, read as an array (C·H, W); zigzag inverse
+`(z >> 1) XOR −(z AND 1)`, cumulative sum along axis 0, `float_order` again for floats, reinterpret as `dtype`, split
+into the C planes and interleave to (H, W, C). Check the fingerprint.
+
+**`tiff_tags.json`:** the tags of the image IFD to restore, byte for byte, in the byte order of the original:
+`{"byteorder": "<" | ">", "tags": [{"code", "type", "count", "b64"}], "sub": {"34665": node, "34853": node}}`,
+where `b64` is the base64 of the value bytes as stored in the file and each node has the same `tags` and `sub` (the
+EXIF node can hold `"40965"`, the Interoperability IFD). Left out of the image IFD: the structure tags, which the
+writer recomputes (256–259, 262, 266, 273, 277–279, 284, 317, 322–325, 338, 339, 347, 513, 514, 529–532), and tags of
+unknown type. Everything else is kept as is: ICC profile (34675), XMP (700), IPTC (33723), Photoshop resources (34377),
+resolution, orientation, descriptions. Values holding absolute file offsets (a MakerNote that uses them, for
+example) are copied as bytes and may no longer point to the right place; `metadata.json` keeps their decoded form.
+
+### Restored TIFF
+
+Same name as the original. Uncompressed, chunky (`PlanarConfiguration` 1), strips of about 1 MB, in the byte order of
+the original; classic TIFF unless the file would exceed 4 GB or a tag uses a 64-bit type (then BigTIFF). Image IFD:
+the structure tags (`ImageWidth`, `ImageLength`, `BitsPerSample`, `Compression` 1, `PhotometricInterpretation` from the
+manifest, `StripOffsets`, `SamplesPerPixel`, `RowsPerStrip`, `StripByteCounts`, `PlanarConfiguration`,
+`SampleFormat`), plus every tag of `tiff_tags.json`; the EXIF, GPS and Interoperability IFDs are written with their
+pointers updated. The file is not the original byte for byte (compression, tiling and layout change), but pixels and
+tags are the same.
+
 ## Thumbnail sidecar (optional, not part of the archive)
 
 `NAME.rawa.jpg` next to `NAME.rawa` (with `--thumbs`): JPEG, long edge 1024 px, built from the preview embedded in the
-RAW (or a half-size development when there is none), already rotated. EXIF: Make, Model, DateTimeOriginal, LensModel,
+RAW (or a half-size development when there is none), or for a TIFF from its pixels (unsigned integers over their
+full range, floats and signed integers between the 0.05th and 99.95th percentile, dark linear data with a median
+below 10 % stretched so that the median lands at 25 %), already rotated. EXIF: Make, Model, DateTimeOriginal, LensModel,
 Artist, Copyright, and ImageDescription `rawarch: NAME.rawa sha256=<sha256 of the original>`. Its modification time
 is the original's. Deleting it loses nothing.

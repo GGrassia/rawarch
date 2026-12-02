@@ -4,9 +4,9 @@ One file per system, with Python, the libraries, the GUI, `licmt` and `zli` insi
 double-click) for the GUI; with a command for the CLI:
 
 ```
-rawarch-1.1.0-windows-x64.exe                                  # GUI
-rawarch-1.1.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
-rawarch-1.1.0-linux-x64 verify ARCHIVE
+rawarch-1.2.0-windows-x64.exe                                  # GUI
+rawarch-1.2.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
+rawarch-1.2.0-linux-x64 verify ARCHIVE
 ```
 
 ## Building

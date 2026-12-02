@@ -126,6 +126,37 @@ def test_viewer(win, qtbot, tmp_path):
     assert not v.restore_btn.isVisible()
 
 
+@pytest.mark.skipif("openzl" not in codecs(), reason="TIFF sources need zli")
+def test_tiff_source(win, qtbot, tmp_path):
+    import numpy as np, tifffile
+    shoot = tmp_path / "mixed"; shoot.mkdir()
+    synthetic_dng(str(shoot / "A"))
+    sky = (0.02 + np.random.default_rng(1).normal(0, 0.002, (200, 300))).astype(np.float32)   # dark linear stack
+    tifffile.imwrite(str(shoot / "S.tif"), sky)
+    win.subfolders.setChecked(False)
+    win.set_source(str(shoot))
+    qtbot.waitUntil(lambda: len(win.files) == 2 and win.compress_btn.isEnabled(), timeout=10000)
+    assert [f["tiff"] for f in sorted(win.files, key=lambda f: f["path"])] == [False, True]
+    pick(win.codec, "openzl"); pick(win.mode, "lossless")
+    qtbot.waitUntil(lambda: len(win.grid.cache) == 2, timeout=20000)
+    win.compress_btn.click()
+    wait_job(qtbot, win)
+    assert win.state["ok"] == 2 and not win.state["failed"], win.log.toPlainText()
+    win.summary.close()
+    arc = tmp_path / "mixed-rawa"
+    win.set_source(str(arc))
+    qtbot.waitUntil(lambda: win.decompress_btn.isEnabled(), timeout=10000)
+    win.decompress_btn.click()
+    wait_job(qtbot, win)
+    res = tmp_path / "mixed-rawa-dng"
+    assert (res / "A.dng").exists() and (res / "S.tif").exists(), win.log.toPlainText()
+    assert np.array_equal(tifffile.imread(str(res / "S.tif")), sky)
+    v = rawarch_gui.Viewer(win, [{"path": str(shoot / "S.tif"), "size": 1, "kind": "raw", "tiff": True}], 0)
+    qtbot.addWidget(v); v.show()
+    qtbot.waitUntil(lambda: not v.view.item.pixmap().isNull() and v.form.rowCount() >= 1, timeout=20000)
+    assert "TIFF" in v.note.text()
+
+
 @pytest.mark.skipif("licmt" not in codecs(), reason="needs licmt (slow enough to cancel)")
 def test_cancel(win, qtbot, tmp_path):
     d = tmp_path / "big"; d.mkdir()

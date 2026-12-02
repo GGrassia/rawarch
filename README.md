@@ -2,6 +2,9 @@
 
 `rawarch` comprime file RAW (testato su Canon CR3, Sony ARW, Nikon NEF, DNG DJI e Fujifilm RAF X-Trans) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee, ecc.
 
+Dalla 1.2.0 archivia anche i **TIFF** (scansioni, export sviluppati, stack astronomici, da 8 a 64 bit, interi o float),
+solo in lossless e solo con OpenZL, e li ripristina come TIFF con gli stessi pixel e gli stessi metadati (§6.7).
+
 Si usa da riga di comando (`rawarch.py`) oppure con l'interfaccia grafica (`rawarch_gui.py`, §3.1).
 
 Ci sono due compressori (`--codec`), da scegliere in base al tempo a disposizione:
@@ -66,7 +69,8 @@ python3 tests/test_end_to_end.py       # test completo su DNG sintetici, qualche
 python3 rawarch.py --version
 ```
 
-`PySide6` (in `requirements.txt`) serve solo per l'interfaccia grafica. Il programma per scrivere i DNG (pidng 4.0.9,
+`imagecodecs` serve per leggere i TIFF compressi (LZW, JPEG, predittore per i float): senza, tifffile legge solo i TIFF
+non compressi o compressi zlib. `PySide6` (in `requirements.txt`) serve solo per l'interfaccia grafica. Il programma per scrivere i DNG (pidng 4.0.9,
 licenza MIT) è incluso in `rawarch_vendor/`: non serve un compilatore C per Python, nemmeno su Windows.
 
 **Windows nativo:** usa i programmi già compilati in `../dist/windows/` (`licmt.exe`, `zli.exe`; controlla le impronte
@@ -84,9 +88,9 @@ versione prima di usarli, e ogni archivio registra le versioni di rawarch e del 
 ### 2.1 Eseguibile unico (senza installare Python)
 
 `packaging/` costruisce un solo file eseguibile per sistema, con dentro Python, le librerie, la GUI, `licmt` e `zli`:
-`rawarch-1.1.0-windows-x64.exe`, `rawarch-1.1.0-linux-x64`, `rawarch-1.1.0-macos-<arch>`. Senza argomenti (o con
+`rawarch-1.2.0-windows-x64.exe`, `rawarch-1.2.0-linux-x64`, `rawarch-1.2.0-macos-<arch>`. Senza argomenti (o con
 doppio clic) apre la GUI; con un comando (`archive`, `restore`, `verify`, `info`, `--version`) è la riga di comando:
-`rawarch-1.1.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025`.
+`rawarch-1.2.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025`.
 
 ```
 powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
@@ -127,7 +131,14 @@ python3 rawarch.py archive /foto/2026-06-14_matrimonio -o /archivio/2026-06-14 -
 
 # modalità con perdita
 python3 rawarch.py archive /foto/panoramica_via_lattea -o /archivio/pano --mode q025
+
+# TIFF: stesso comando, anche mescolati ai RAW (sempre lossless, sempre openzl)
+python3 rawarch.py archive /scansioni/rullino_12 -o /archivio/rullino_12 --thumbs
 ```
+
+Nelle cartelle vengono presi i RAW (`.cr3`, `.cr2`, `.arw`, `.nef`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`, `.srw`) e i
+TIFF (`.tif`, `.tiff`). Con `--mode q025`/`q050` su una cartella mista i RAW vengono quantizzati e i TIFF archiviati in
+lossless, con un AVVISO.
 
 Il codec predefinito è `openzl` (dalla 1.1.0; nelle versioni 1.0.x era `licmt`, l'unico disponibile). Per la
 compressione massima: `--codec licmt`.
@@ -146,7 +157,7 @@ solo le fasce con almeno lo 0,5% dei pixel). Il dettaglio per fascia è nel mani
 - Se due file di origine produrrebbero lo stesso archivio (es. `IMG_0001.CR3` e `IMG_0001.ARW` nella stessa
   cartella di destinazione), il comando si ferma prima di iniziare.
 
-### 3.3 Ripristinare in DNG
+### 3.3 Ripristinare (RAW in DNG, TIFF in TIFF)
 
 ```bash
 python3 rawarch.py restore /archivio/matrimonio_rossi -o /lavoro/da_rieditare
@@ -154,7 +165,8 @@ python3 rawarch.py restore /archivio/2026-06-14 -o /lavoro/2026-06-14 --keep-tre
 python3 rawarch.py restore /archivio/2026-06-14/IMG_0001.rawa -o .
 ```
 
-Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Il codec giusto viene scelto in
+Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Un TIFF torna con il nome
+dell'originale (`scansione_01.tif`) e la sua data di modifica. Il codec giusto viene scelto in
 automatico in base all'archivio. Anche qui valgono `--keep-tree` e `--skip-existing`.
 
 ### 3.4 Verificare un archivio (senza ripristinarlo)
@@ -196,6 +208,9 @@ nomi in conflitto), 3 annullato.
 | `dng_tags.json` | solo se l'originale è un DNG (es. DJI): profilo colore, esposizione di base, profilo di rumore e correzioni dell'obiettivo originali, reinseriti nel DNG ripristinato |
 | `raw.lict` oppure `raw.zl` | i pixel compressi con `licmt` oppure con OpenZL |
 | `LEGGIMI_rawarch.md` | questo documento, così ogni archivio si autodescrive |
+
+Gli archivi di TIFF contengono invece `image.zl` (i pixel compressi con OpenZL) e `tiff_tags.json` (i tag del TIFF
+copiati byte per byte, compresi EXIF, GPS, profilo ICC e XMP), senza `metadata_blobs/` né `dng_tags.json`.
 
 Il manifesto registra il codec usato e la sua versione. Il formato completo è descritto in `docs/ARCHIVE_FORMAT.md`.
 La miniatura `NOME.rawa.jpg` (con `--thumbs`) sta fuori dall'archivio: si può cancellare senza perdere nulla.
@@ -296,7 +311,31 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 - Fotocamere uscite dopo la versione di LibRaw installata: aggiorna `rawpy`.
 - **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI, Nikon D3S e D4, Fujifilm X-T1 e X-T5). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
 
-### 6.7 Integrità e backup
+### 6.7 TIFF
+
+- **Solo lossless, solo OpenZL.** Le modalità `q` si basano sul modello di rumore di un sensore raw lineare. Un TIFF
+  sviluppato (con gamma, demosaicizzato, magari ripulito dal rumore) non lo segue. Se chiedi `q025`/`q050` il TIFF
+  viene archiviato in lossless e il manifesto lo registra (`fallback`). Con `--codec licmt` i TIFF usano comunque openzl.
+- **Cosa si accetta:** un'immagine per file, in scala di grigi o RGB, a 8, 16, 32 o 64 bit, interi (con o senza segno)
+  o float, con qualunque compressione leggibile (nessuna, LZW, ZIP, JPEG...), a strisce o a riquadri, BigTIFF compresi.
+- **Cosa si rifiuta**, con un errore e senza toccare niente: TIFF con più pagine o immagini ridotte, livelli Photoshop
+  (salva il file appiattito), canali alfa o maschere, CMYK, Lab, a palette. Niente viene scartato in silenzio.
+- **Cosa torna:** un TIFF con lo stesso nome, gli stessi pixel (verificati con l'impronta SHA-256, bit per bit anche
+  nei float) e gli stessi tag: EXIF, GPS, profilo ICC, XMP, IPTC, risorse Photoshop, risoluzione, orientamento.
+  Il file però è **non compresso** e con un'altra disposizione interna, quindi è più grande dell'originale se questo
+  era compresso. Se serve, ricomprimilo con un qualunque programma (lossless).
+- **TIFF JPEG.** I pixel archiviati sono quelli decodificati da imagecodecs, che vengono ripristinati come RGB non
+  compresso. Il JPEG originale non si riottiene, e un altro decodificatore JPEG potrebbe dare valori leggermente diversi.
+- **MakerNote con offset assoluti** (rara nei TIFF): viene copiata byte per byte e potrebbe non essere più leggibile
+  dai programmi. La sua versione decodificata resta in `metadata.json`.
+- **Quanto si guadagna.** Su immagini sintetiche realistiche: export RGB a 16 bit 68% dell'originale non compresso
+  (TIFF ZIP con predittore: 79%), RGB a 8 bit 33% (ZIP: 39%), scansione B/N a 16 bit con grana 81%; stack
+  astronomici float32 circa 70%. Su TIFF già compressi il guadagno è minore. Misura sui tuoi file prima di cancellare
+  gli originali.
+- **Miniature** (`--thumbs`): fatte dai pixel. I dati lineari scuri (stack astronomici) vengono stirati in automatico,
+  come la STF di PixInsight, altrimenti sarebbero neri.
+
+### 6.8 Integrità e backup
 
 `rawarch` **non sostituisce un backup**. Un singolo byte corrotto in un `.rawa` rende illeggibile almeno un riquadro dell'immagine, e la verifica segnala il file come danneggiato.
 
@@ -339,8 +378,10 @@ Perché non si può comprimere di più in lossless: la maggior parte dei bit di 
 ## 9. Leggibilità nel lungo periodo
 
 - Il formato è volutamente semplice: ZIP, JSON e un flusso compresso (documentato in `licmt.c`, oppure un frame OpenZL; la trasformazione è descritta in `docs/ARCHIVE_FORMAT.md`).
-- Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (pidng è incluso). `rawpy` serve solo per archiviare.
+- Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (pidng è incluso; il TIFF lo scrive rawarch
+  stesso). `rawpy`, `tifffile` e `imagecodecs` servono solo per archiviare.
 - Conserva le cartelle `rawarch` e `licmt` (sorgenti inclusi) e il programma `zli` usato insieme agli archivi, oppure annota le versioni usate: ogni archivio le registra nel manifesto. `licmt.c` è C standard, tra i linguaggi con più probabilità di essere ancora compilabili fra 10-20 anni. OpenZL è un progetto open source di Meta (licenza BSD): conserva anche i sorgenti della versione usata (tag `v0.3.0`).
 - Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo
   licmt, trasformazione lossy `offset_v1`), 2 = rawarch ≥ 1.1.0 (codec, disposizione dei pixel e trasformazione lossy
-  `anscombe_c1` registrati nel manifesto). rawarch 1.1.0 legge entrambi; le versioni 1.0.x rifiutano il formato 2.
+  `anscombe_c1` registrati nel manifesto), 3 = TIFF (rawarch ≥ 1.2.0). rawarch 1.2.0 legge tutti e tre e scrive i
+  RAW ancora in formato 2; le versioni 1.0.x rifiutano i formati 2 e 3, le 1.1.x il formato 3.

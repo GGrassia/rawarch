@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rawarch"
-version = "1.1.0"
-description = "Compact archiving of camera RAW files (CR3, ARW, DNG, ...) with restore to DNG"
+version = "1.2.0"
+description = "Compact archiving of camera RAW files (CR3, ARW, DNG, ...) with restore to DNG, and of TIFF files (lossless)"
 requires-python = ">=3.9"
-dependencies = ["rawpy>=0.18", "numpy>=1.21", "tifffile>=2022.1", "Pillow>=9.0", "send2trash>=1.8"]
+dependencies = ["rawpy>=0.18", "numpy>=1.21", "tifffile>=2022.1", "imagecodecs>=2024.1", "Pillow>=9.0", "send2trash>=1.8"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.5"]
