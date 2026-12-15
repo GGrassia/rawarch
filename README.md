@@ -1,84 +1,119 @@
-# rawarch — archiviazione compatta di file RAW
+# Rawarch
 
-`rawarch` comprime file RAW (testato su Canon CR3, Sony ARW, Nikon NEF, DNG DJI e Fujifilm RAF X-Trans) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee, ecc.
+Rawarch archivia i file RAW delle fotocamere (Canon CR3, Sony ARW, Nikon NEF, Fujifilm RAF, DNG e altri) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee e programmi simili. Dalla versione 1.2.0 archivia anche i file **TIFF** (scansioni, esportazioni sviluppate, stack astronomici) in modalità lossless e li ripristina come TIFF con gli stessi pixel e gli stessi metadati.
 
-Dalla 1.2.0 archivia anche i **TIFF** (scansioni, export sviluppati, stack astronomici, da 8 a 64 bit, interi o float),
-solo in lossless e solo con OpenZL, e li ripristina come TIFF con gli stessi pixel e gli stessi metadati (§6.7).
+Rawarch si usa dall'app macOS **Rawarch.app** (interfaccia grafica) oppure da riga di comando. Ogni archivio viene decompresso e verificato automaticamente prima di essere scritto con il nome definitivo: un file `.rawa` presente è un archivio già verificato.
 
-Si usa da riga di comando (`rawarch.py`) oppure con l'interfaccia grafica (`rawarch_gui.py`, §3.1).
+## Caratteristiche principali
 
-Ci sono due compressori (`--codec`), da scegliere in base al tempo a disposizione:
+- Compressione **lossless** bit per bit oppure modalità **q025** e **q050** con perdita controllata e limitata.
+- Due codec: **OpenZL** (predefinito, veloce) e **licmt** (compressione massima, molto più lento).
+- RAW e TIFF nello stesso strumento, con ripristino in DNG o TIFF.
+- Verifica SHA-256 dei pixel durante la scrittura, con i comandi `verify` e `restore`.
+- Miniature JPEG opzionali (`--thumbs`) e anteprime nella interfaccia grafica.
+- Formato di archivio aperto e documentato: un normale ZIP con manifesto JSON e un flusso compresso descritto in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md).
 
-| Codec | Velocità | Compressione | Programma necessario |
-|---|---|---|---|
-| `openzl` (predefinito) | **pochi secondi** per foto | buona | `zli` (OpenZL, Meta) |
-| `licmt` | **minuti** per foto (lavori notturni) | massima; sperimentale | `licmt` (progetto affiancato) |
+## Installazione
 
-e tre modalità (`--mode`), utilizzabili con entrambi:
+### macOS: app Rawarch.app
 
-| Modalità | Cosa conserva | Uso consigliato |
-|---|---|---|
-| `lossless` | i pixel raw **identici bit per bit** a quelli dell'originale | tutto ciò che non vuoi toccare nemmeno di un bit |
-| `q025` | pixel quantizzati con passo 0,25 σ del rumore (rumore totale +0,5%) | archivio con riduzione forte, differenza non percepibile |
-| `q050` | pixel quantizzati con passo 0,5 σ del rumore (rumore totale +1,9%) | archivio con riduzione massima |
+Rawarch per macOS è distribuito come app `Rawarch.app` tramite il tap Homebrew [GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap). Il cask compila l'app **sul Mac dell'utente** dai sorgenti e la installa in `/Applications`: non serve Python né un comando da terminale. La compilazione è locale, quindi l'app non ha la quarantena di Gatekeeper e si apre al doppio clic anche senza una firma Developer ID. Viene compilata per l'architettura del Mac: arm64 su Apple Silicon, x86-64 su Intel. La prima installazione richiede alcuni minuti perché scarica le dipendenze di build, compila `licmt` e `zli` e prepara l'app.
 
-Le modalità `q025` e `q050` sono **con perdita**: ciò che scartano non si recupera più.
+#### Con CaskHub (consigliato per la maggior parte degli utenti)
 
----
+[CaskHub](https://caskhub.app/) è un'app macOS gratuita e open source che offre un'interfaccia grafica per Homebrew Cask, senza bisogno di usare il terminale. Esegue il vero `brew`, quindi Rawarch resta gestibile anche da riga di comando. Richiede macOS 15.6 o successivo e Homebrew (CaskHub può installarlo guidandoti se manca).
 
-## 1. Risultati misurati
+Rawarch è pubblicato in un tap di terze parti, non nel catalogo ufficiale Homebrew: non comparirà in Discover, Top Charts o nelle categorie di CaskHub, ma nella sezione **Taps** dopo aver aggiunto `ggrassia/tap`.
 
-Misure sui file di prova (anteprime incorporate rimosse, metadati conservati):
+1. Installa CaskHub da <https://caskhub.app/> oppure con:
 
-| File | Originale | licmt lossless | licmt q050 | openzl lossless | openzl q025 | openzl q050 |
-|---|---|---|---|---|---|---|
-| Sony ARW (33 MP, ISO 100) | 44,4 MB | 27,8 MB (−37%) | 16,5 MB (−63%) | 33,4 MB (−25%) | 25,1 MB (−43%) | 21,4 MB (−52%) |
-| Canon R5 CR3 (45 MP, ISO 4000) | 58,1 MB | 50,1 MB (−14%) | **19,0 MB (−67%)** | 54,2 MB (−7%) | 29,6 MB (−49%) | 22,8 MB (−61%) |
-| Fujifilm X-T5 RAF compresso (40 MP, ISO 125) | 39,3 MB | 36,0 MB (−8%) | 22,0 MB (−44%) | 34,4 MB (−12%) | 31,4 MB (−20%) | 30,3 MB (−23%) |
-| DJI DNG (100 MP, ISO 100) | 121,2 MB | 107,3 MB (−11%) | 40,6 MB (−66%) | 112,9 MB (−7%) | 67,6 MB (−44%) | 54,9 MB (−55%) |
+   ```bash
+   brew install --cask caskhub
+   ```
 
-Misure della 1.1.0 (ombre corrette, §6.5; passo minimo di 1 DN). Le misure su NEF e RAF X-T1 e il confronto con la
-1.0.2 sono nel CHANGELOG.
+2. Apri CaskHub e seleziona **Taps** nella barra laterale. Se la voce non è visibile, attivala in Impostazioni → **Show Taps**.
+3. Clicca **+** (**Add Tap**) in alto, oppure **Add Tap** nella schermata vuota.
+4. Nel campo incolla il comando:
 
-Tempi con 8 core, verifica inclusa: openzl circa 6 s per foto (22 s il DNG DJI da 121 MB, misure su Windows); licmt 92 s per l'ARW (Linux; vedi §5).
+   ```bash
+   brew install --cask ggrassia/tap/rawarch
+   ```
 
-`q025` con licmt sul CR3: 24,7 MB, il 49% del lossless.
+   CaskHub riconosce il comando, aggiunge il tap `ggrassia/tap` e propone di installare `rawarch` con una finestra "Install rawarch?" che avvisa che il cask viene da `ggrassia/tap`, non da Homebrew, e che installarlo autorizza Homebrew a eseguire il suo codice su questo Mac. In alternativa puoi incollare `ggrassia/tap` (o l'URL `https://github.com/GGrassia/homebrew-tap`), cliccare **Add Tap**, scegliere Rawarch dalla sezione **Taps** e cliccare **Install**: in questo caso compare l'avviso "Trust and install rawarch from ggrassia/tap?".
+5. Clicca **Install** per confermare. Da quel momento Homebrew è autorizzato a caricare il cask ed eseguire il suo script di compilazione su questo Mac.
+6. Attendi qualche minuto. CaskHub mostra lo stato dell'operazione, ma la compilazione locale può restare a lungo sulla fase di installazione senza messaggi nuovi: è normale. Non chiudere CaskHub durante la compilazione.
+   - Se `Rawarch.app` è aperta, chiudila e riprova: l'installazione si ferma per non sovrascrivere un'app in uso.
+   - Se macOS chiede il permesso **App Management**, abilitalo in Impostazioni di Sistema → Privacy e Sicurezza → App Management per CaskHub (o per il Terminale, se usi Homebrew da riga di comando), poi riprova.
+   - Se CaskHub segnala che il tap non è affidabile per le dipendenze di Rawarch, esegui una volta da Terminale `brew trust ggrassia/tap` e riprova da CaskHub.
+7. Al termine `Rawarch.app` è in `/Applications`. La trovi anche in CaskHub sotto **Taps** e **Library → Installed**.
 
-Il guadagno dipende molto da fotocamera e ISO:
-- **Sony**: la compressione lossless interna è semplice, quindi c'è molto margine.
-- **Canon**: comprime già vicino al limite teorico, quindi in lossless il guadagno viene quasi solo dalle anteprime rimosse.
-- **ISO alti**: il rumore fotonico domina e il lossless guadagna poco. Le modalità `q` restano efficaci, perché lavorano proprio sul rumore.
+**Aggiornare e disinstallare con CaskHub**
 
----
+- CaskHub aggiorna periodicamente i tap e controlla gli aggiornamenti con `brew outdated`. Quando viene pubblicata una nuova versione di Rawarch, l'app compare in **Library → Updates**: clicca **Update** e attendi la nuova compilazione locale. Puoi forzare il controllo dei tap con **Refresh Taps** nella sezione Taps o **Refresh Updates** in Updates.
+- Per disinstallare, seleziona Rawarch in **Taps** o **Library → Installed** e scegli **Uninstall**. Se CaskHub propone **Trust and Uninstall**, significa che Homebrew non ha più fiducia nel tap: la conferma serve a completare la disinstallazione.
+- CaskHub permette anche di bloccare gli aggiornamenti di un cask (**Pin**) e di gestire i tap di terze parti come qualsiasi altro cask Homebrew.
 
-## 2. Installazione
-
-### 2.1 macOS: app da Homebrew (consigliato)
-
-Su macOS l'app si installa con il cask del tap [GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap):
+#### Da Terminale con Homebrew
 
 ```bash
 brew tap ggrassia/tap
-brew trust ggrassia/tap
+brew trust ggrassia/tap          # Homebrew 7 richiede di fidarsi esplicitamente dei tap di terze parti
 brew install --cask ggrassia/tap/rawarch
 ```
 
-Il cask compila `Rawarch.app` **sul Mac dell'utente** dai sorgenti e la installa in `/Applications`: non serve Python né
-un comando da terminale. Poiché la compilazione è locale, l'app non ha la quarantena di Gatekeeper e si apre al doppio
-clic anche senza firma Developer ID. Compila per arm64 su Apple Silicon e per x86-64 su Intel. La prima installazione
-richiede qualche minuto (wheel da PyPI e compilazione di `zli`). Dettagli, aggiornamento, disinstallazione e pulizia
-della vecchia formula sono nel README del tap.
+Su versioni più vecchie di Homebrew senza il comando `brew trust`, salta quella riga: Homebrew chiede conferma al momento dell'installazione. Se `Rawarch.app` è aperta, l'installazione o l'aggiornamento si fermano e chiedono di chiuderla prima di continuare.
 
-Per lo sviluppo da sorgente, invece, segui le istruzioni qui sotto.
+Per aggiornare:
 
-### 2.2 Da sorgente
+```bash
+brew update && brew upgrade --cask rawarch
+```
 
-Requisiti: Python ≥ 3.9, sistema a 64 bit: Windows, macOS o Linux. Serve almeno uno dei due compressori:
+Per forzare una ricompilazione:
 
-- **licmt**: progetto separato (cartella `../licmt`). Va compilato (gcc o clang) e testato prima dell'uso.
-- **zli** (OpenZL 0.3.0): per Windows c'è il programma ufficiale, già in `../dist/windows/zli.exe`. Su macOS e Linux
-  va compilato dai sorgenti di OpenZL (https://github.com/facebook/openzl, tag `v0.3.0`): `make zli` (servono cmake e
-  un compilatore C/C++), poi copia `zli` in `../dist/macos/` o `../dist/linux/`, oppure nel `PATH`.
+```bash
+brew reinstall --cask rawarch
+```
+
+Per disinstallare:
+
+```bash
+brew uninstall --cask rawarch
+brew autoremove                 # facoltativo: rimuove python@3.12, licmt e openzl se non servono più
+```
+
+Maggiori dettagli su trust, permessi, aggiornamenti e disinstallazione sono nel [README del tap](https://github.com/GGrassia/homebrew-tap).
+
+Se avevi installato la vecchia formula `rawarch` (solo riga di comando), rimuovila prima di passare al cask:
+
+```bash
+brew uninstall --formula rawarch
+brew autoremove
+rm -f "$(brew --prefix)/bin/rawarch"   # solo se il vecchio symlink è rimasto
+brew update && brew install --cask ggrassia/tap/rawarch
+```
+
+Controlla che non sia più avanzato niente: `brew list --versions rawarch` non deve stampare nulla.
+
+### Windows e Linux
+
+Per Windows e Linux non ci sono release precompilate ufficiali. Il repository include gli script in `packaging/` che costruiscono un eseguibile singolo con Python, le librerie, la GUI, `licmt` e `zli` inclusi:
+
+```
+powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
+powershell -ExecutionPolicy Bypass -File packaging\build-linux-docker.ps1  # Linux, da Windows con Docker Desktop
+bash packaging/build-linux-docker.sh                                       # Linux, da Linux/macOS con Docker
+bash packaging/build-unix.sh                                               # sul sistema stesso (Linux o macOS)
+```
+
+Ogni build controlla `licmt` con i test di conformità, prova il file prodotto (archivia, verifica e ripristina DNG sintetici con entrambi i codec, avvia la GUI) e scrive l'impronta `.sha256`. Dettagli in [`packaging/README.md`](packaging/README.md).
+
+### Da sorgente
+
+Requisiti: Python 3.9 o successivo, sistema a 64 bit (Windows, macOS o Linux). Serve almeno uno dei due compressori:
+
+- **licmt**: progetto separato (cartella `../licmt`). Va compilato con gcc o clang e testato prima dell'uso.
+- **zli** (OpenZL 0.3.0): su Windows esiste il programma ufficiale (per esempio in `../dist/windows/zli.exe`); su macOS e Linux va compilato dai sorgenti di OpenZL (<https://github.com/facebook/openzl>, tag `v0.3.0`) con `make zli` (servono cmake e un compilatore C/C++), poi copiato in `../dist/macos/` o `../dist/linux/`, oppure messo nel `PATH`.
 
 ```bash
 cd licmt
@@ -89,59 +124,44 @@ python3 tests/test_end_to_end.py       # test completo su DNG sintetici, qualche
 python3 rawarch.py --version
 ```
 
-`imagecodecs` serve per leggere i TIFF compressi (LZW, JPEG, predittore per i float): senza, tifffile legge solo i TIFF
-non compressi o compressi zlib. `PySide6` (in `requirements.txt`) serve solo per l'interfaccia grafica. Il programma per scrivere i DNG (pidng 4.0.9,
-licenza MIT) è incluso in `rawarch_vendor/`: non serve un compilatore C per Python, nemmeno su Windows.
+`imagecodecs` serve per leggere i TIFF compressi (LZW, JPEG, predittore per i float): senza, `tifffile` legge solo i TIFF non compressi o compressi zlib. `PySide6` (in `requirements.txt`) serve solo per l'interfaccia grafica. Il programma per scrivere i DNG (`pidng` 4.0.9, licenza MIT) è incluso in `rawarch_vendor/`: non serve un compilatore C per Python, nemmeno su Windows.
 
-**Windows nativo:** usa i programmi già compilati in `../dist/windows/` (`licmt.exe`, `zli.exe`; controlla le impronte
-nei file `.sha256`) oppure compila licmt con `build-windows.bat` (gcc MinGW-w64, per esempio da MSYS2 o WinLibs). Per
-licmt esegui `python tests\selftest.py` e `python tests\run_vectors.py` nella cartella licmt: **devono passare
-entrambi prima di usare gli archivi su quella macchina**. Il resto è identico: `pip install -r requirements.txt` e
-`python rawarch.py ...` (oppure `pythonw rawarch_gui.py`).
+Rawarch cerca `licmt` e `zli` in quest'ordine: variabile `RAWARCH_LICMT` / `RAWARCH_ZLI`, accanto a `rawarch.py`, nel progetto affiancato (`../licmt`, `../openzl`), in `../dist/<windows|macos|linux>/`, nel `PATH`. Ne controlla la versione prima di usarli, e ogni archivio registra le versioni di rawarch e del compressore usato.
 
-rawarch cerca `licmt` e `zli` in quest'ordine: variabile `RAWARCH_LICMT` / `RAWARCH_ZLI`, accanto a `rawarch.py`, nel
-progetto affiancato (`../licmt`, `../openzl`), in `../dist/<windows|macos|linux>/`, nel `PATH`. Ne controlla la
-versione prima di usarli, e ogni archivio registra le versioni di rawarch e del compressore usato.
+**Esegui `make test` di licmt su ogni macchina e dopo ogni ricompilazione.** Controlla che la compilazione produca esattamente gli stessi bit della versione di riferimento: è la garanzia che gli archivi creati su un computer si leggono su un altro (vedi "Riproducibilità della compilazione").
 
-**Esegui `make test` di licmt su ogni macchina e dopo ogni ricompilazione.** Controlla che questa compilazione produca esattamente gli stessi bit della versione di riferimento: è la garanzia che gli archivi creati su un computer si leggono su un altro (vedi §6.1).
+**Windows nativo:** usa i programmi già compilati in `../dist/windows/` (`licmt.exe`, `zli.exe`; controlla le impronte nei file `.sha256`) oppure compila `licmt` con `build-windows.bat` (gcc MinGW-w64, per esempio da MSYS2 o WinLibs). Per `licmt` esegui `python tests\selftest.py` e `python tests\run_vectors.py` nella cartella `licmt`: **devono passare entrambi prima di usare gli archivi su quella macchina**. Il resto è identico: `pip install -r requirements.txt` e `python rawarch.py ...` (oppure `pythonw rawarch_gui.py`).
 
-### 2.3 Eseguibile unico (senza installare Python)
+## Uso
 
-`packaging/` costruisce un eseguibile autonomo per sistema, con dentro Python, le librerie, la GUI, `licmt` e `zli`:
-`rawarch-1.2.0-windows-x64.exe`, `rawarch-1.2.0-linux-x64` e, su macOS, `Rawarch.app`. Senza argomenti (o con doppio
-clic) apre la GUI; con un comando (`archive`, `restore`, `verify`, `info`, `--version`) è la riga di comando:
-`rawarch-1.2.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025` (su macOS:
-`Rawarch.app/Contents/MacOS/Rawarch archive FOTO -o ARCHIVIO`).
+### Interfaccia grafica
 
-```
-powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
-powershell -ExecutionPolicy Bypass -File packaging\build-linux-docker.ps1  # Linux, da Windows con Docker Desktop
-bash packaging/build-linux-docker.sh                                       # Linux, da Linux/macOS con Docker
-bash packaging/build-unix.sh                                               # sul sistema stesso (Linux o macOS)
-```
-
-Ogni build controlla licmt con i test di conformità, poi prova il file prodotto (archivia, verifica e ripristina DNG
-sintetici con entrambi i codec, avvia la GUI) e scrive l'impronta `.sha256`. Dettagli in `packaging/README.md`.
-
-## 3. Uso
-
-### 3.1 Interfaccia grafica
+Con l'app macOS, apri `Rawarch.app` (doppio clic o dalla cartella Applicazioni); senza argomenti apre la finestra:
 
 ```bash
 python3 rawarch_gui.py [CARTELLA]      # Windows: pythonw rawarch_gui.py; dopo pip install .[gui]: rawarch-gui
 ```
 
-L'interfaccia è in inglese. A sinistra si scelgono (o si trascinano) la cartella di origine e quella di destinazione,
-il codec e la modalità; a destra compaiono le miniature dei RAW e degli archivi presenti. **Compress!** si attiva
-solo se nella cartella ci sono RAW, **Decompress!** solo se ci sono archivi `.rawa`. Prima di partire mostra una stima
-di dimensione e tempo; durante il lavoro, avanzamento e tempo residuo, con "Stop after this file" e "Cancel now".
-Doppio clic su una miniatura: visualizzatore con zoom (rotella, `F` adatta, `1` dimensioni reali), frecce ←/→,
-dati di scatto e, per gli archivi, ripristino e verifica del singolo file.
+L'interfaccia è in inglese. A sinistra si scelgono (o si trascinano) la cartella di origine e quella di destinazione, il codec e la modalità; a destra compaiono le miniature dei RAW e degli archivi presenti. **Compress!** si attiva solo se nella cartella ci sono RAW o TIFF, **Decompress!** solo se ci sono archivi `.rawa`. Prima di partire mostra una stima di dimensione e tempo; durante il lavoro avanzamento e tempo residuo, con "Stop after this file" e "Cancel now". Doppio clic su una miniatura: visualizzatore con zoom (rotella, `F` adatta, `1` dimensioni reali), frecce ←/→, dati di scatto e, per gli archivi, ripristino e verifica del singolo file.
 
-L'opzione "Delete originals after compressing" non viene mai ricordata e chiede conferma ogni volta (§3.2). Ogni
-lavoro esegue `rawarch.py` in un processo separato: le opzioni corrispondono a quelle della riga di comando.
+L'opzione "Delete originals after compressing" non viene mai ricordata e chiede conferma ogni volta. Ogni lavoro esegue `rawarch.py` in un processo separato: le opzioni corrispondono a quelle della riga di comando.
 
-### 3.2 Archiviare
+### Riga di comando
+
+Su macOS, `Rawarch.app` funziona anche da riga di comando:
+
+```bash
+/Applications/Rawarch.app/Contents/MacOS/Rawarch --version
+/Applications/Rawarch.app/Contents/MacOS/Rawarch verify /archivio
+```
+
+Da sorgente o dopo `pip install .`:
+
+```bash
+python3 rawarch.py --version          # oppure il comando installato: rawarch --version
+```
+
+#### Archiviare
 
 ```bash
 # un file
@@ -157,28 +177,18 @@ python3 rawarch.py archive /foto/panoramica_via_lattea -o /archivio/pano --mode 
 python3 rawarch.py archive /scansioni/rullino_12 -o /archivio/rullino_12 --thumbs
 ```
 
-Nelle cartelle vengono presi i RAW (`.cr3`, `.cr2`, `.arw`, `.nef`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`, `.srw`) e i
-TIFF (`.tif`, `.tiff`). Con `--mode q025`/`q050` su una cartella mista i RAW vengono quantizzati e i TIFF archiviati in
-lossless, con un AVVISO.
+Nelle cartelle vengono presi i RAW (`.cr3`, `.cr2`, `.arw`, `.nef`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`, `.srw`) e i TIFF (`.tif`, `.tiff`). Con `--mode q025`/`q050` su una cartella mista i RAW vengono quantizzati e i TIFF archiviati in lossless, con un AVVISO.
 
-Il codec predefinito è `openzl` (dalla 1.1.0; nelle versioni 1.0.x era `licmt`, l'unico disponibile). Per la
-compressione massima: `--codec licmt`.
+Il codec predefinito è `openzl` (dalla 1.1.0; nelle versioni 1.0.x era `licmt`, l'unico disponibile). Per la compressione massima: `--codec licmt`.
 
-Per ogni file stampa dimensione prima e dopo, tempo e, nelle modalità `q`, l'errore aggiunto in unità di σ: la media
-e, accanto, la fascia di luminosità peggiore (es. `errore aggiunto 0.144σ (fascia peggiore 1-9 DN: 0.152σ)`; contano
-solo le fasce con almeno lo 0,5% dei pixel). Il dettaglio per fascia è nel manifesto (`lossy.error_by_band`). Ogni archivio viene **decompresso e verificato automaticamente** prima di essere scritto con il nome definitivo: un file `.rawa` presente è un file già verificato. In caso di errore resta solo un `.rawa.partial`, da cancellare.
+Per ogni file stampa dimensione prima e dopo, tempo e, nelle modalità `q`, l'errore aggiunto in unità di σ: la media e, accanto, la fascia di luminosità peggiore (es. `errore aggiunto 0.144σ (fascia peggiore 1-9 DN: 0.152σ)`; contano solo le fasce con almeno lo 0,5% dei pixel). Il dettaglio per fascia è nel manifesto (`lossy.error_by_band`). Ogni archivio viene **decompresso e verificato automaticamente** prima di essere scritto con il nome definitivo: in caso di errore resta solo un `.rawa.partial`, da cancellare.
 
-- `--thumbs`: accanto a ogni archivio scrive `NOME.rawa.jpg` (1024 px, ruotata, con data di scatto, fotocamera e
-  riferimento all'archivio negli EXIF). Permette di sfogliare l'archivio con qualunque programma di foto senza
-  ripristinare nulla.
-- `--delete-originals`: dopo che l'archivio di un file è stato verificato, sposta il RAW originale nel **Cestino**
-  (non lo cancella definitivamente). Non si può usare con `--no-verify`. Attenzione: su chiavette USB e dischi di
-  rete Windows non ha un Cestino e il file viene cancellato davvero. Leggi prima §7.
+- `--thumbs`: accanto a ogni archivio scrive `NOME.rawa.jpg` (1024 px, ruotata, con data di scatto, fotocamera e riferimento all'archivio negli EXIF). Permette di sfogliare l'archivio con qualunque programma di foto senza ripristinare nulla.
+- `--delete-originals`: dopo che l'archivio di un file è stato verificato, sposta il RAW originale nel **Cestino** (non lo cancella definitivamente). Non si può usare con `--no-verify`. Attenzione: su chiavette USB e dischi di rete Windows non ha un Cestino e il file viene cancellato davvero.
 - `--skip-existing`: salta i file il cui archivio esiste già; serve a riprendere un lavoro interrotto.
-- Se due file di origine produrrebbero lo stesso archivio (es. `IMG_0001.CR3` e `IMG_0001.ARW` nella stessa
-  cartella di destinazione), il comando si ferma prima di iniziare.
+- Se due file di origine produrrebbero lo stesso archivio (es. `IMG_0001.CR3` e `IMG_0001.ARW` nella stessa cartella di destinazione), il comando si ferma prima di iniziare.
 
-### 3.3 Ripristinare (RAW in DNG, TIFF in TIFF)
+#### Ripristinare (RAW in DNG, TIFF in TIFF)
 
 ```bash
 python3 rawarch.py restore /archivio/matrimonio_rossi -o /lavoro/da_rieditare
@@ -186,11 +196,9 @@ python3 rawarch.py restore /archivio/2026-06-14 -o /lavoro/2026-06-14 --keep-tre
 python3 rawarch.py restore /archivio/2026-06-14/IMG_0001.rawa -o .
 ```
 
-Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Un TIFF torna con il nome
-dell'originale (`scansione_01.tif`) e la sua data di modifica. Il codec giusto viene scelto in
-automatico in base all'archivio. Anche qui valgono `--keep-tree` e `--skip-existing`.
+Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Un TIFF torna con il nome dell'originale (`scansione_01.tif`) e la sua data di modifica. Il codec giusto viene scelto in automatico in base all'archivio. Anche qui valgono `--keep-tree` e `--skip-existing`.
 
-### 3.4 Verificare un archivio (senza ripristinarlo)
+#### Verificare un archivio (senza ripristinarlo)
 
 ```bash
 python3 rawarch.py verify /archivio            # ricorsivo
@@ -198,26 +206,84 @@ python3 rawarch.py verify /archivio            # ricorsivo
 
 Conviene eseguirlo dopo ogni copia su un nuovo disco o supporto, e periodicamente (per esempio una volta l'anno).
 
-### 3.5 Ispezionare
+#### Ispezionare
 
 ```bash
 python3 rawarch.py info IMG_0001.rawa          # manifesto: modalità, codec, impronte, parametri di rumore, EXIF
 ```
 
-### 3.6 Opzioni comuni
+#### Opzioni comuni
 
-- `-j N`: numero di processi paralleli di licmt (predefinito: tutti i core). Abbassalo se la RAM non basta (§5).
+- `-j N`: numero di processi paralleli di licmt (predefinito: tutti i core). Abbassalo se la RAM non basta.
 - `--no-recursive`: non entra nelle sottocartelle.
 - `--no-verify`: salta la verifica e dimezza il tempo. **Sconsigliato** per un archivio.
-- `--progress json`: un evento JSON per riga su stdout; sullo stdin accetta `stop` (finisce il file in corso e si
-  ferma) e `cancel` (interrompe subito, codice di uscita 3). È l'interfaccia usata dalla GUI.
+- `--progress json`: un evento JSON per riga su stdout; sullo stdin accetta `stop` (finisce il file in corso e si ferma) e `cancel` (interrompe subito, codice di uscita 3). È l'interfaccia usata dalla GUI.
 
-Codici di uscita: 0 tutto bene, 1 alcuni file non riusciti, 2 errore che impedisce di iniziare (programma mancante,
-nomi in conflitto), 3 annullato.
+Codici di uscita: 0 tutto bene, 1 alcuni file non riusciti, 2 errore che impedisce di iniziare (programma mancante, nomi in conflitto), 3 annullato.
 
----
+## Codec e modalità
 
-## 4. Cosa contiene un archivio `.rawa`
+Ci sono due compressori (`--codec`), da scegliere in base al tempo a disposizione:
+
+| Codec | Velocità | Compressione | Programma necessario |
+|---|---|---|---|
+| `openzl` (predefinito) | **pochi secondi** per foto | buona | `zli` (OpenZL, Meta) |
+| `licmt` | **minuti** per foto (lavori notturni) | massima; sperimentale | `licmt` (progetto affiancato) |
+
+Tre modalità (`--mode`), utilizzabili con entrambi i codec:
+
+| Modalità | Cosa conserva | Uso consigliato |
+|---|---|---|
+| `lossless` | i pixel raw **identici bit per bit** a quelli dell'originale | tutto ciò che non vuoi toccare nemmeno di un bit |
+| `q025` | pixel quantizzati con passo 0,25 σ del rumore (rumore totale +0,5%) | archivio con riduzione forte, differenza non percepibile |
+| `q050` | pixel quantizzati con passo 0,5 σ del rumore (rumore totale +1,9%) | archivio con riduzione massima |
+
+Le modalità `q025` e `q050` sono **con perdita**: ciò che scartano non si recupera più.
+
+## Risultati misurati
+
+Misure sui file di prova (anteprime incorporate rimosse, metadati conservati):
+
+| File | Originale | licmt lossless | licmt q050 | openzl lossless | openzl q025 | openzl q050 |
+|---|---|---|---|---|---|---|
+| Sony ARW (33 MP, ISO 100) | 44,4 MB | 27,8 MB (−37%) | 16,5 MB (−63%) | 33,4 MB (−25%) | 25,1 MB (−43%) | 21,4 MB (−52%) |
+| Canon R5 CR3 (45 MP, ISO 4000) | 58,1 MB | 50,1 MB (−14%) | **19,0 MB (−67%)** | 54,2 MB (−7%) | 29,6 MB (−49%) | 22,8 MB (−61%) |
+| Fujifilm X-T5 RAF compresso (40 MP, ISO 125) | 39,3 MB | 36,0 MB (−8%) | 22,0 MB (−44%) | 34,4 MB (−12%) | 31,4 MB (−20%) | 30,3 MB (−23%) |
+| DJI DNG (100 MP, ISO 100) | 121,2 MB | 107,3 MB (−11%) | 40,6 MB (−66%) | 112,9 MB (−7%) | 67,6 MB (−44%) | 54,9 MB (−55%) |
+
+Misure della versione 1.1.0 (formato RAW invariato in 1.2.0; ombre corrette, passo minimo di 1 DN). Le misure su NEF e RAF X-T1 e il confronto con la 1.0.2 sono nel [CHANGELOG](CHANGELOG.md).
+
+Tempi con 8 core, verifica inclusa: openzl circa 6 s per foto (22 s il DNG DJI da 121 MB, misure su Windows); licmt 92 s per l'ARW (Linux). `q025` con licmt sul CR3: 24,7 MB, il 49% del lossless.
+
+Il guadagno dipende molto da fotocamera e ISO:
+
+- **Sony**: la compressione lossless interna è semplice, quindi c'è molto margine.
+- **Canon**: comprime già vicino al limite teorico, quindi in lossless il guadagno viene quasi solo dalle anteprime rimosse.
+- **ISO alti**: il rumore fotonico domina e il lossless guadagna poco. Le modalità `q` restano efficaci, perché lavorano proprio sul rumore.
+
+## Formati supportati e limiti
+
+### RAW
+
+- **Supportati e testati**: Canon R5 CR3, Sony 33 MP ARW, DNG DJI, Nikon D3S e D4 NEF, Fujifilm X-T1 (RAF non compresso) e X-T5 (RAF compresso X-Trans). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom prima di fidarti.
+- **Fujifilm X-Trans** (dalla 1.1.0): supportato in tutte le modalità. Da verificare i **colori in Lightroom** del DNG X-Trans ripristinato: prova qualche file prima di cancellare gli originali.
+- **Canon Dual Pixel RAW**: viene archiviata **solo l'immagine principale**. Il secondo sotto-fotogramma, usato per il micro-aggiustamento della messa a fuoco, va perso.
+- **Canon C-RAW e Sony "compressed" (con perdita)**: funzionano. Vengono archiviati i valori già decodificati.
+- **Non supportati** (danno errore): Sigma Foveon, sensori monocromatici, CFA a 4 colori, Fujifilm SuperCCD/EXR, Sony pixel-shift (ARQ), Canon sRAW/mRAW.
+- Fotocamere uscite dopo la versione di LibRaw installata: aggiorna `rawpy`.
+
+### TIFF
+
+- **Solo lossless, solo OpenZL.** Le modalità `q` si basano sul modello di rumore di un sensore raw lineare. Un TIFF sviluppato (con gamma, demosaicizzato, magari ripulito dal rumore) non lo segue. Se chiedi `q025`/`q050` il TIFF viene archiviato in lossless e il manifesto lo registra (`fallback`). Con `--codec licmt` i TIFF usano comunque openzl.
+- **Cosa si accetta:** un'immagine per file, in scala di grigi o RGB, a 8, 16, 32 o 64 bit, interi (con o senza segno) o float, con qualunque compressione leggibile (nessuna, LZW, ZIP, JPEG...), a strisce o a riquadri, BigTIFF compresi.
+- **Cosa si rifiuta**, con un errore e senza toccare niente: TIFF con più pagine o immagini ridotte, livelli Photoshop (salva il file appiattito), canali alfa o maschere, CMYK, Lab, a palette. Niente viene scartato in silenzio.
+- **Cosa torna:** un TIFF con lo stesso nome, gli stessi pixel (verificati con l'impronta SHA-256, bit per bit anche nei float) e gli stessi tag: EXIF, GPS, profilo ICC, XMP, IPTC, risorse Photoshop, risoluzione, orientamento. Il file però è **non compresso** e con un'altra disposizione interna, quindi è più grande dell'originale se questo era compresso. Se serve, ricomprimilo con un qualunque programma lossless.
+- **TIFF JPEG.** I pixel archiviati sono quelli decodificati da `imagecodecs`, che vengono ripristinati come RGB non compresso. Il JPEG originale non si riottiene, e un altro decodificatore JPEG potrebbe dare valori leggermente diversi.
+- **MakerNote con offset assoluti** (raro nei TIFF): viene copiata byte per byte e potrebbe non essere più leggibile dai programmi. La sua versione decodificata resta in `metadata.json`.
+- **Quanto si guadagna.** Su immagini sintetiche realistiche: export RGB a 16 bit 68% dell'originale non compresso (TIFF ZIP con predittore: 79%), RGB a 8 bit 33% (ZIP: 39%), scansione B/N a 16 bit con grana 81%; stack astronomici float32 circa 70%. Su TIFF già compressi il guadagno è minore. Misura sui tuoi file prima di cancellare gli originali.
+- **Miniature** (`--thumbs`): fatte dai pixel. I dati lineari scuri (stack astronomici) vengono stirati in automatico, come la STF di PixInsight, altrimenti sarebbero neri.
+
+## Cosa contiene un archivio `.rawa`
 
 È un normale file ZIP (non compresso), apribile con qualunque programma:
 
@@ -230,23 +296,17 @@ nomi in conflitto), 3 annullato.
 | `raw.lict` oppure `raw.zl` | i pixel compressi con `licmt` oppure con OpenZL |
 | `LEGGIMI_rawarch.md` | questo documento, così ogni archivio si autodescrive |
 
-Gli archivi di TIFF contengono invece `image.zl` (i pixel compressi con OpenZL) e `tiff_tags.json` (i tag del TIFF
-copiati byte per byte, compresi EXIF, GPS, profilo ICC e XMP), senza `metadata_blobs/` né `dng_tags.json`.
+Gli archivi di TIFF contengono invece `image.zl` (i pixel compressi con OpenZL) e `tiff_tags.json` (i tag del TIFF copiati byte per byte, compresi EXIF, GPS, profilo ICC e XMP), senza `metadata_blobs/` né `dng_tags.json`.
 
-Il manifesto registra il codec usato e la sua versione. Il formato completo è descritto in `docs/ARCHIVE_FORMAT.md`.
-La miniatura `NOME.rawa.jpg` (con `--thumbs`) sta fuori dall'archivio: si può cancellare senza perdere nulla.
+Il manifesto registra il codec usato e la sua versione. Il formato completo è descritto in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md). La miniatura `NOME.rawa.jpg` (con `--thumbs`) sta fuori dall'archivio: si può cancellare senza perdere nulla.
 
 **Cosa viene conservato:** i pixel raw (inclusi i bordi mascherati del sensore), tutti i metadati, il nome e la data del file.
 
 **Cosa NON viene conservato:** le anteprime JPEG incorporate e la struttura binaria del file originale. Non si riottiene il `.CR3` o `.ARW` originale, ma un DNG con gli stessi pixel (in lossless) e gli stessi metadati.
 
----
+## Prestazioni
 
-## 5. Prestazioni
-
-**openzl:** circa 6 s per foto da 33-45 MP (lettura, compressione e verifica), 10-15 s nelle modalità `q`; un
-matrimonio da 3000 foto richiede circa 5 ore. I file vengono elaborati uno alla volta (RAM non misurata in dettaglio;
-la parte Python usa 1-1,5 GB su file da 45 MP).
+**openzl:** circa 6 s per foto da 33-45 MP (lettura, compressione e verifica), 10-15 s nelle modalità `q`; un matrimonio da 3000 foto richiede circa 5 ore. I file vengono elaborati uno alla volta (la parte Python usa 1-1,5 GB su file da 45 MP).
 
 **licmt:** misure su **un solo core**, comprensive di compressione e verifica:
 
@@ -261,59 +321,46 @@ Il ripristino richiede circa metà di quei tempi.
 
 **RAM:** circa 135 MB per processo di `licmt`, più 1-1,5 GB per Python su file da 45 MP. Su 16 core servono circa 3,5 GB. Se la RAM non basta, usa `-j` con un valore più basso.
 
----
+## Avvertenze importanti
 
-## 6. Avvertenze importanti (gotcha)
-
-### 6.1 Riproducibilità della compilazione: la più importante
+### Riproducibilità della compilazione di licmt
 
 `licmt` usa calcoli in virgola mobile. Sono identici su tutte le CPU moderne **solo se** il compilatore non riordina né fonde le operazioni.
 
 - Compila **sempre** con il `Makefile` fornito, che usa `-O2 -ffp-contract=off -fno-fast-math`.
 - **Mai** `-ffast-math`, mai x87 a 32 bit. Il codice si rifiuta di compilare in questi casi.
-- Esempio reale, verificato durante lo sviluppo: compilando con `-O3 -march=native` **senza** `-ffp-contract=off`, `licmt` funziona perfettamente con sé stesso, ma produce un flusso diverso. Un archivio creato con quella versione non si leggerebbe con la versione standard, e viceversa. il self-test di licmt (`make test`) intercetta proprio questo caso.
+- Esempio reale verificato durante lo sviluppo: compilando con `-O3 -march=native` **senza** `-ffp-contract=off`, `licmt` funziona perfettamente con sé stesso, ma produce un flusso diverso. Un archivio creato con quella versione non si leggerebbe con la versione standard, e viceversa. Il self-test di licmt (`make test`) intercetta proprio questo caso.
 - Testato su x86-64 Linux con gcc e su Windows x86-64 (build MinGW-w64, test superati). **Prima di affidarti a un Mac Apple Silicon o ARM**, esegui `make test` di licmt e prova a ripristinare su quella macchina un archivio creato su un'altra.
 
-**OpenZL.** Il limite principale è un altro: il programma `zli` dichiara di **non garantire la stabilità tra versioni**. Ogni archivio registra la versione di zli e
-del formato dei dati OpenZL. Prima di aggiornare zli, esegui `verify` su qualche archivio esistente con la nuova
-versione; se non li legge, conserva la versione vecchia (per esempio in `../dist/`) insieme agli archivi.
-Verificato: archivi openzl creati su Windows letti su Linux e viceversa, con zli 0.3.0.
+**OpenZL.** Il programma `zli` dichiara di **non garantire la stabilità tra versioni**. Ogni archivio registra la versione di `zli` e del formato dei dati OpenZL. Prima di aggiornare `zli`, esegui `verify` su qualche archivio esistente con la nuova versione; se non li legge, conserva la versione vecchia (per esempio in `../dist/`) insieme agli archivi. Verificato: archivi openzl creati su Windows letti su Linux e viceversa, con `zli` 0.3.0.
 
-### 6.2 Non si riottiene il file originale
+### Non si riottiene il file originale
 
 Il ripristino produce un **DNG**, non il CR3 o ARW. In modalità lossless i pixel sono garantiti identici: l'impronta SHA-256 dei pixel decodificati viene confrontata con quella dell'originale a ogni verifica e ripristino. Il file però è diverso.
 
 - **Colori.** Il DNG usa la matrice colore di LibRaw (derivata da quella Adobe, un solo illuminante D65). Lightroom potrebbe mostrare colori leggermente diversi da quelli dell'import del CR3 o ARW, e potrebbe non offrire i profili "Camera Standard/Faithful…". Prova su un file campione prima di cancellare gli originali.
 - **Correzione obiettivo.** Il DNG contiene il modello dell'obiettivo, ma il riconoscimento automatico del profilo in Lightroom non è garantito. Verifica su un campione.
 - **Esposizione di base.** Adobe applica a ogni modello di fotocamera una "BaselineExposure" propria; nel DNG è 0. Lo stesso file potrebbe apparire leggermente più chiaro o più scuro (tipicamente meno di mezzo stop).
-- **Originali già in DNG (DJI e simili).** Il DNG ripristinato riceve gli stessi tag dell'originale: matrici colore e profilo incorporato (mappe di tinta e saturazione, curva tonale), BaselineExposure, NoiseProfile, bilanciamento del bianco, nome univoco della fotocamera, ritagli predefiniti e **OpcodeList** (correzione di distorsione e vignettatura dell'obiettivo). I tag legati alla geometria vengono copiati solo se l'area utile ripristinata coincide con quella originale; in caso contrario `restore` stampa un AVVISO.
-  **Gli archivi DJI creati con la prima versione di rawarch (senza `dng_tags.json`) non contengono questi dati**: se hai ancora gli originali, ricreali.
+- **Originali già in DNG (DJI e simili).** Il DNG ripristinato riceve gli stessi tag dell'originale: matrici colore e profilo incorporato (mappe di tinta e saturazione, curva tonale), BaselineExposure, NoiseProfile, bilanciamento del bianco, nome univoco della fotocamera, ritagli predefiniti e **OpcodeList** (correzione di distorsione e vignettatura dell'obiettivo). I tag legati alla geometria vengono copiati solo se l'area utile ripristinata coincide con quella originale; in caso contrario `restore` stampa un AVVISO. **Gli archivi DJI creati con la prima versione di rawarch (senza `dng_tags.json`) non contengono questi dati**: se hai ancora gli originali, ricreali.
 - I DNG ripristinati sono **non compressi** (circa 2 byte per pixel: ~90 MB per un R5). Se li tieni, Adobe DNG Converter li può ricomprimere.
 
-### 6.3 Le tue modifiche NON sono nell'archivio
+### Le modifiche non sono nell'archivio
 
-`rawarch` archivia il raw e i metadati della fotocamera. Ritocchi, ritagli, preset, valutazioni e parole chiave di Lightroom stanno nel **catalogo** o nei file **XMP**, non nell'archivio. Un DNG ripristinato viene visto da Lightroom come una foto nuova.
+Rawarch archivia il raw e i metadati della fotocamera. Ritocchi, ritagli, preset, valutazioni e parole chiave di Lightroom stanno nel **catalogo** o nei file **XMP**, non nell'archivio. Un DNG ripristinato viene visto da Lightroom come una foto nuova.
 
 Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esporta i file XMP (Metadati → Salva metadati su file) e conservali accanto agli archivi.
 
-### 6.4 Metadati
+### Metadati
 
-- **Nell'archivio** ci sono tutti: in `metadata.json`, e per CR3 e RAF anche i blocchi originali byte per byte. Nei RAF
-  Fujifilm gli EXIF vengono letti dal JPEG incorporato; le maker notes Fujifilm restano nel blocco `EXIF.tiff`.
+- **Nell'archivio** ci sono tutti: in `metadata.json`, e per CR3 e RAF anche i blocchi originali byte per byte. Nei RAF Fujifilm gli EXIF vengono letti dal JPEG incorporato; le maker notes Fujifilm restano nel blocco `EXIF.tiff`.
 - **Dentro il DNG**, tutti i metadati originali sono incorporati nel campo `DNGPrivateData`, ma i programmi ne leggono solo una parte.
 - **Visibili in Lightroom** sono solo: fotocamera, numero di serie, data e ora di scatto, tempo, diaframma, ISO, focale, obiettivo, autore e copyright. **Il GPS non viene scritto in forma leggibile nel DNG** (resta in `metadata.json`).
 
-### 6.5 Modalità con perdita (`q025`, `q050`)
+### Modalità con perdita (`q025`, `q050`)
 
 - Sono **irreversibili**. L'archivio indica sempre la modalità usata (`info`), e lo stesso vale per il campo ImageDescription del DNG.
 - Nelle modalità `q`, anche i pixel fuori dall'immagine (bordi mascherati, padding dei Sony) vengono quantizzati e possono cambiare: non sono immagine e non finiscono nel DNG ripristinato. L'errore aggiunto riportato si riferisce solo all'area visibile.
-- **Ombre profonde negli archivi creati prima della 1.1.0.** Fino alla 1.0.2 la trasformazione usava un offset che
-  entrava anche nel modello di rumore: vicino al nero il passo era molto più grande del previsto. Misurato su un Nikon
-  D3S a ISO 3200 in `q050`: 1,28σ al nero o sotto e 0,74σ tra 1 e 9 DN sopra il nero, invece di circa 0,15σ; l'errore
-  medio riportato (0,52σ su quel file) lo nascondeva solo in parte. Le scene scure (astrofotografia, notturni) sono le
-  più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia) e i
-  file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come
-  prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
+- **Ombre profonde negli archivi creati prima della 1.1.0.** Fino alla 1.0.2 la trasformazione usava un offset che entrava anche nel modello di rumore: vicino al nero il passo era molto più grande del previsto. Misurato su un Nikon D3S a ISO 3200 in `q050`: 1,28σ al nero o sotto e 0,74σ tra 1 e 9 DN sopra il nero, invece di circa 0,15σ; l'errore medio riportato (0,52σ su quel file) lo nascondeva solo in parte. Le scene scure (astrofotografia, notturni) sono le più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia) e i file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
 - Il modello di rumore viene stimato automaticamente su ogni file, e l'errore aggiunto viene misurato fascia per fascia. Se la stima fallisce (immagini senza zone uniformi, file anomali) o se una fascia con almeno lo 0,5% dei pixel supera il limite (0,11σ in `q025`, 0,20σ in `q050`), quel file viene archiviato in **lossless**, con un AVVISO e la riga `OK` che termina con "in lossless invece di q025/q050". Nessun archivio lossy esce dai limiti; il manifesto registra la modalità richiesta e il motivo (`fallback`).
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.
@@ -321,52 +368,15 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 - Dove il passo calcolato sarebbe sotto 1 DN (sensori con rumore di lettura molto basso, soprattutto in `q025`) il passo resta di 1 DN: quei pixel, i più scuri, vengono conservati esattamente.
 - **DNG DJI.** I pixel di questi DNG sono già elaborati nel drone (valori a passi di 3 DN, rumore correlato tra pixel vicini): la stima del rumore legge meno rumore di quello reale, quindi il passo è più fine del previsto e i file `q` un po' più grandi, mai peggiori. Alcuni pixel superano il livello di bianco dichiarato (65535 contro 62400): nelle modalità `q` diventano esattamente il bianco, che è comunque il valore a cui ogni programma li taglia.
 
-### 6.6 File non supportati, o supportati in parte
+### Integrità e backup
 
-- **Non supportati** (danno errore): Sigma Foveon, sensori monocromatici, CFA a 4 colori, Fujifilm SuperCCD/EXR, Sony pixel-shift (ARQ), Canon sRAW/mRAW.
-- **Fujifilm X-Trans** (dalla 1.1.0): supportato in tutte le modalità. Testato su due file: X-T1 (16 MP, RAF non
-  compresso) e X-T5 (40 MP, RAF compresso). Da verificare: i **colori in Lightroom** del DNG X-Trans ripristinato:
-  prova qualche file prima di cancellare gli originali.
-- **Canon Dual Pixel RAW**: viene archiviata **solo l'immagine principale**. Il secondo sotto-fotogramma, usato per il micro-aggiustamento della messa a fuoco, va perso.
-- **Canon C-RAW e Sony "compressed" (con perdita)**: funzionano. Vengono archiviati i valori già decodificati.
-- Fotocamere uscite dopo la versione di LibRaw installata: aggiorna `rawpy`.
-- **Testato su pochi file** (Canon R5, Sony 33 MP, DNG DJI, Nikon D3S e D4, Fujifilm X-T1 e X-T5). Per ogni nuovo modello di fotocamera, archivia e ripristina qualche file di prova e controllalo in Lightroom.
-
-### 6.7 TIFF
-
-- **Solo lossless, solo OpenZL.** Le modalità `q` si basano sul modello di rumore di un sensore raw lineare. Un TIFF
-  sviluppato (con gamma, demosaicizzato, magari ripulito dal rumore) non lo segue. Se chiedi `q025`/`q050` il TIFF
-  viene archiviato in lossless e il manifesto lo registra (`fallback`). Con `--codec licmt` i TIFF usano comunque openzl.
-- **Cosa si accetta:** un'immagine per file, in scala di grigi o RGB, a 8, 16, 32 o 64 bit, interi (con o senza segno)
-  o float, con qualunque compressione leggibile (nessuna, LZW, ZIP, JPEG...), a strisce o a riquadri, BigTIFF compresi.
-- **Cosa si rifiuta**, con un errore e senza toccare niente: TIFF con più pagine o immagini ridotte, livelli Photoshop
-  (salva il file appiattito), canali alfa o maschere, CMYK, Lab, a palette. Niente viene scartato in silenzio.
-- **Cosa torna:** un TIFF con lo stesso nome, gli stessi pixel (verificati con l'impronta SHA-256, bit per bit anche
-  nei float) e gli stessi tag: EXIF, GPS, profilo ICC, XMP, IPTC, risorse Photoshop, risoluzione, orientamento.
-  Il file però è **non compresso** e con un'altra disposizione interna, quindi è più grande dell'originale se questo
-  era compresso. Se serve, ricomprimilo con un qualunque programma (lossless).
-- **TIFF JPEG.** I pixel archiviati sono quelli decodificati da imagecodecs, che vengono ripristinati come RGB non
-  compresso. Il JPEG originale non si riottiene, e un altro decodificatore JPEG potrebbe dare valori leggermente diversi.
-- **MakerNote con offset assoluti** (rara nei TIFF): viene copiata byte per byte e potrebbe non essere più leggibile
-  dai programmi. La sua versione decodificata resta in `metadata.json`.
-- **Quanto si guadagna.** Su immagini sintetiche realistiche: export RGB a 16 bit 68% dell'originale non compresso
-  (TIFF ZIP con predittore: 79%), RGB a 8 bit 33% (ZIP: 39%), scansione B/N a 16 bit con grana 81%; stack
-  astronomici float32 circa 70%. Su TIFF già compressi il guadagno è minore. Misura sui tuoi file prima di cancellare
-  gli originali.
-- **Miniature** (`--thumbs`): fatte dai pixel. I dati lineari scuri (stack astronomici) vengono stirati in automatico,
-  come la STF di PixInsight, altrimenti sarebbero neri.
-
-### 6.8 Integrità e backup
-
-`rawarch` **non sostituisce un backup**. Un singolo byte corrotto in un `.rawa` rende illeggibile almeno un riquadro dell'immagine, e la verifica segnala il file come danneggiato.
+Rawarch **non sostituisce un backup**. Un singolo byte corrotto in un `.rawa` rende illeggibile almeno un riquadro dell'immagine, e la verifica segnala il file come danneggiato.
 
 - Mantieni almeno due copie su supporti diversi, una delle quali fuori sede.
 - Esegui `verify` dopo ogni copia e periodicamente.
 - Facoltativo ma utile: aggiungi dati di recupero PAR2 per cartella (`par2 create -r10 recupero.par2 *.rawa`). Permettono di riparare file parzialmente corrotti.
 
----
-
-## 7. Procedura consigliata prima di cancellare gli originali
+### Procedura consigliata prima di cancellare gli originali
 
 1. `make test` nel progetto licmt (se usi licmt): deve passare.
 2. Archivia una cartella di prova.
@@ -376,33 +386,34 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 6. Conserva insieme agli archivi: le cartelle `rawarch` e `licmt` (sorgenti inclusi), il programma `zli` usato, il catalogo o gli XMP di Lightroom e, per i primi tempi, qualche file originale come controllo.
 7. Solo a questo punto, cancella gli originali.
 
-`--delete-originals` (nella GUI "Delete originals after compressing") sposta ogni originale nel Cestino subito dopo
-la verifica del suo archivio: è comodo, ma salta i passi 3-6. Usalo solo dopo aver fatto almeno una volta questa
-procedura con la stessa fotocamera, e svuota il Cestino solo dopo il passo 5.
+`--delete-originals` (nella GUI "Delete originals after compressing") sposta ogni originale nel Cestino subito dopo la verifica del suo archivio: è comodo, ma salta i passi 3-6. Usalo solo dopo aver fatto almeno una volta questa procedura con la stessa fotocamera, e svuota il Cestino solo dopo il passo 5. Su chiavette USB e dischi di rete Windows non ha un Cestino e il file viene cancellato davvero.
 
----
+## Leggibilità nel lungo periodo
 
-## 8. Come funziona
+- Il formato è volutamente semplice: ZIP, JSON e un flusso compresso (documentato in `licmt.c`, oppure un frame OpenZL; la trasformazione è descritta in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md)).
+- Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (`pidng` è incluso; il TIFF lo scrive rawarch stesso). `rawpy`, `tifffile` e `imagecodecs` servono solo per archiviare.
+- Conserva le cartelle `rawarch` e `licmt` (sorgenti inclusi) e il programma `zli` usato insieme agli archivi, oppure annota le versioni usate: ogni archivio le registra nel manifesto. `licmt.c` è C standard, tra i linguaggi con più probabilità di essere ancora compilabili fra 10-20 anni. OpenZL è un progetto open source di Meta (licenza BSD): conserva anche i sorgenti della versione usata (tag `v0.3.0`).
+- Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo licmt, trasformazione lossy `offset_v1`), 2 = rawarch ≥ 1.1.0 (codec, disposizione dei pixel e trasformazione lossy `anscombe_c1` registrati nel manifesto), 3 = TIFF (rawarch ≥ 1.2.0). Rawarch 1.2.0 legge tutti e tre e scrive i RAW ancora in formato 2; le versioni 1.0.x rifiutano i formati 2 e 3, le 1.1.x il formato 3.
+
+## Come funziona
 
 1. **Lettura.** LibRaw (tramite `rawpy`) decodifica il mosaico completo (Bayer 2×2 o X-Trans 6×6); i metadati vengono letti direttamente dal file.
 2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde, ma non scende mai sotto 1 DN: i valori raw sono interi, e un passo più fine costerebbe bit senza conservare nulla in più.
-3. **Compressione (`licmt`).** Il mosaico viene diviso in riquadri da 512×512, ciascuno compresso in modo indipendente su un core diverso. In ogni riquadro, separazione nei quattro piani colore, previsione di ogni pixel tramite una decina di predittori combinati (minimi quadrati adattivi), modelli di probabilità contestuali e codifica aritmetica.
-   Per X-Trans licmt usa la stessa modalità a 2×2: misurata, è la più efficace anche su quel mosaico.
+3. **Compressione (`licmt`).** Il mosaico viene diviso in riquadri da 512×512, ciascuno compresso in modo indipendente su un core diverso. In ogni riquadro, separazione nei quattro piani colore, previsione di ogni pixel tramite una decina di predittori combinati (minimi quadrati adattivi), modelli di probabilità contestuali e codifica aritmetica. Per X-Trans licmt usa la stessa modalità a 2×2: misurata, è la più efficace anche su quel mosaico.
    **Compressione (`openzl`).** I piani di fase del mosaico (4 per il Bayer, 36 per X-Trans) vengono messi uno sotto l'altro; ogni riga viene sostituita dalla differenza con la riga precedente, e le differenze vengono codificate in zigzag (numeri piccoli, positivi o negativi, diventano numeri piccoli). Tutto è esattamente invertibile. Il risultato passa a OpenZL al livello massimo (22), con il profilo per numeri a 16 bit.
 4. **Verifica.** Decompressione completa e confronto dell'impronta SHA-256 dei pixel.
 5. **Ripristino.** Decompressione, verifica dell'impronta, scrittura di un DNG 1.4 con la geometria e i parametri colore della fotocamera.
 
 Perché non si può comprimere di più in lossless: la maggior parte dei bit di un raw è rumore fotonico, cioè informazione realmente casuale. Per il teorema di codifica di sorgente di Shannon non si può rappresentare con meno bit della sua entropia. Su questi file `licmt` arriva a pochi punti percentuali da quel limite.
 
----
+## Sviluppo e test
 
-## 9. Leggibilità nel lungo periodo
+I test si trovano in `tests/`:
 
-- Il formato è volutamente semplice: ZIP, JSON e un flusso compresso (documentato in `licmt.c`, oppure un frame OpenZL; la trasformazione è descritta in `docs/ARCHIVE_FORMAT.md`).
-- Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (pidng è incluso; il TIFF lo scrive rawarch
-  stesso). `rawpy`, `tifffile` e `imagecodecs` servono solo per archiviare.
-- Conserva le cartelle `rawarch` e `licmt` (sorgenti inclusi) e il programma `zli` usato insieme agli archivi, oppure annota le versioni usate: ogni archivio le registra nel manifesto. `licmt.c` è C standard, tra i linguaggi con più probabilità di essere ancora compilabili fra 10-20 anni. OpenZL è un progetto open source di Meta (licenza BSD): conserva anche i sorgenti della versione usata (tag `v0.3.0`).
-- Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo
-  licmt, trasformazione lossy `offset_v1`), 2 = rawarch ≥ 1.1.0 (codec, disposizione dei pixel e trasformazione lossy
-  `anscombe_c1` registrati nel manifesto), 3 = TIFF (rawarch ≥ 1.2.0). rawarch 1.2.0 legge tutti e tre e scrive i
-  RAW ancora in formato 2; le versioni 1.0.x rifiutano i formati 2 e 3, le 1.1.x il formato 3.
+```bash
+python3 tests/test_end_to_end.py       # test completo su DNG sintetici, qualche minuto
+python3 tests/test_compat.py           # compatibilità con archivi creati da versioni precedenti
+python3 -m pytest tests/test_gui.py    # GUI fuori schermo (richiede PySide6 e pytest-qt)
+```
+
+Le build per gli eseguibili singoli (Windows, Linux e `Rawarch.app` su macOS) sono descritte in [`packaging/README.md`](packaging/README.md). Il codice di rawarch è vibe-coded: fidati dei test, non dell'autore.

@@ -85,7 +85,7 @@ def human_time(s):
 
 
 def est_seconds(codec, mode, n, jobs):
-    per = 7.0 if codec == "openzl" else 600.0 / max(1, min(jobs, 16))     # README §5: ~600 s on one core
+    per = 7.0 if codec == "openzl" else 600.0 / max(1, min(jobs, 16))     # README, Prestazioni: ~600 s on one core
     return n * (per + (8.0 if mode != "lossless" else 0.0))
 
 
