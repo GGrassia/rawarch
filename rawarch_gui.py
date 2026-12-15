@@ -50,12 +50,13 @@ QLabel#section { font-weight: 600; font-size: 10.5pt; margin-top: 12px; }
 QLabel#title { font-weight: 700; font-size: 13pt; }
 QPushButton#primary, QPushButton#secondary { padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 10.5pt; }
 QPushButton#primary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); }
-QPushButton#primary:disabled { background: palette(button); color: palette(mid); border: 1px solid palette(mid); }
+# palette(mid) is almost black in Fusion's dark theme: disabled labels need a fixed mid-grey to stay readable.
+QPushButton#primary:disabled { background: palette(button); color: #8a8a8a; border: 1px solid palette(mid); }
 QPushButton#secondary { background: palette(button); border: 1px solid palette(mid); }
-QPushButton#secondary:disabled { color: palette(mid); }
+QPushButton#secondary:disabled { color: #8a8a8a; }
 QPushButton[segment="true"] { padding: 6px 8px; border: 1px solid palette(mid); border-radius: 0; background: palette(base); }
 QPushButton[segment="true"]:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
-QPushButton[segment="true"]:disabled { color: palette(mid); }
+QPushButton[segment="true"]:disabled { color: #8a8a8a; }
 QPushButton[pos="first"] { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
 QPushButton[pos="last"] { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
 QCheckBox#danger { color: #dc2626; }

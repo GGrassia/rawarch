@@ -20,7 +20,7 @@ Steps:
      lossless; the GUI starts and stays up (Qt "offscreen" platform, nothing shown);
   5. SHA-256 next to the executable.
 """
-import argparse, hashlib, json, os, platform, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, hashlib, json, os, platform, plistlib, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)                       # rawarch/
@@ -33,6 +33,8 @@ ZLI_WINDOWS_URL = f"{OPENZL_REPO}/releases/download/{OPENZL_TAG}/openzl-cli-wind
 ZLI_WINDOWS_SHA256 = "ed535417d2266661244a69d6eed9b7ec7f5800b982d1885db8f02006cb24ebcf"
 # PyInstaller work files and compiled tools; the Docker build keeps them inside the container
 WORK = os.environ.get("RAWARCH_BUILD_WORK") or os.path.join(PROJECT, "build", f"pyinstaller-{SYSTEM}")
+APP_NAME = "Rawarch"
+BUNDLE_ID = "com.ggrassia.rawarch"
 
 
 def log(msg):
@@ -161,7 +163,55 @@ def build(licmt, zli, name):
     out = os.path.join(PROJECT, "dist", name + EXE)
     if not os.path.isfile(out):
         fail(f"PyInstaller did not produce {out}")
-    return out
+    if SYSTEM == "macos":
+        return bundle_macos(out)
+    return out, out
+
+
+def bundle_macos(exe):
+    """Wraps PyInstaller's one-file executable in a Rawarch.app bundle (Finder opens the GUI; CLI arguments work
+    from the executable inside Contents/MacOS)."""
+    dist = os.path.join(PROJECT, "dist")
+    app = os.path.join(dist, APP_NAME + ".app")
+    if os.path.exists(app):
+        shutil.rmtree(app)
+    contents = os.path.join(app, "Contents")
+    macos_dir = os.path.join(contents, "MacOS")
+    resources = os.path.join(contents, "Resources")
+    os.makedirs(macos_dir)
+    os.makedirs(resources)
+    target_exe = os.path.join(macos_dir, APP_NAME)
+    shutil.move(exe, target_exe)
+    os.chmod(target_exe, mode=0o755)
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": APP_NAME,
+        "CFBundleExecutable": APP_NAME,
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": APP_NAME,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version(),
+        "CFBundleVersion": version(),
+        "CFBundleSupportedPlatforms": ["MacOSX"],
+        "LSApplicationCategoryType": "public.app-category.photography",
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+    }
+    icon = os.path.join(HERE, APP_NAME + ".icns")
+    if os.path.isfile(icon):
+        shutil.copy2(icon, os.path.join(resources, APP_NAME + ".icns"))
+        info["CFBundleIconFile"] = APP_NAME
+    with open(os.path.join(contents, "Info.plist"), "wb") as f:
+        plistlib.dump(info, f, sort_keys=False)
+    with open(os.path.join(contents, "PkgInfo"), "w") as f:
+        f.write("APPL????")
+    # Ad-hoc signature: mandatory on Apple Silicon and enough for an app built locally (no quarantine).
+    codesign = shutil.which("codesign") or "/usr/bin/codesign"
+    run([codesign, "--force", "--sign", "-", app])
+    run([codesign, "--verify", "--deep", "--strict", app])
+    return target_exe, app
 
 
 # ---------------------------------------------------------------- smoke test
@@ -181,6 +231,15 @@ def smoke_test(exe):
     if version() not in v:
         fail(f"--version says {v!r}, expected {version()}")
     log(f"--version: {v}")
+    if SYSTEM == "macos":
+        app = os.path.dirname(os.path.dirname(os.path.dirname(exe)))
+        if not app.endswith(".app"):
+            fail(f"macOS executable is not inside an .app bundle: {exe}")
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        if info.get("CFBundleShortVersionString") != version() or info.get("CFBundleExecutable") != APP_NAME:
+            fail(f"unexpected Info.plist: {info}")
+        log(f"ok  {os.path.basename(app)} bundle ({info.get('CFBundleIdentifier')})")
     td = tempfile.mkdtemp(prefix="rawarch-smoke-")
     try:
         for kind, kw in (("bayer", {}), ("xtrans", {"h": 500, "w": 760, "pattern": XTRANS})):
@@ -233,13 +292,22 @@ def smoke_test(exe):
             log(f"ok  tiff {name}")
     finally:
         shutil.rmtree(td, ignore_errors=True)
-    # GUI: starts and keeps running (offscreen: nothing is shown); killed after a few seconds
+    # GUI: starts and keeps running (offscreen: nothing is shown); killed after a few seconds.
+    # PyInstaller one-file apps run the GUI in a child process: start a new process group and kill the whole group,
+    # otherwise the GUI survives the test (and a later Homebrew preflight sees "Rawarch.app is running").
     p = subprocess.Popen([exe], env=dict(env, QT_QPA_PLATFORM="offscreen"), stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT)
+                         stderr=subprocess.STDOUT, start_new_session=True)
     time.sleep(12)
     if p.poll() is not None:
         fail(f"the GUI exited at once (code {p.returncode}):\n{p.stdout.read().decode('utf-8', 'replace')}")
-    p.kill(); p.wait()
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=10)
+    except ProcessLookupError:
+        pass
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
     log("ok  GUI starts")
 
 
@@ -249,19 +317,26 @@ def main():
     ap.add_argument("--zli", help="zli (OpenZL CLI) to bundle (default: ../dist/<system>/, else downloaded/built)")
     ap.add_argument("--no-test", action="store_true", help="skip the smoke test of the built executable")
     a = ap.parse_args()
-    name = f"rawarch-{version()}-{SYSTEM}-{arch()}"
+    name = APP_NAME if SYSTEM == "macos" else f"rawarch-{version()}-{SYSTEM}-{arch()}"
     licmt, zli = find_licmt(a.licmt), find_zli(a.zli)
     for t in (licmt, zli):
-        if os.name != "nt":
+        if os.name != "nt" and not os.access(t, os.X_OK):
             os.chmod(t, os.stat(t).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     check_tools(licmt, zli)
-    exe = build(licmt, zli, name)
+    exe, artifact = build(licmt, zli, name)
     if not a.no_test:
         smoke_test(exe)
     digest = sha256(exe)
-    with open(exe + ".sha256", "w") as f:
-        f.write(f"{digest}  {os.path.basename(exe)}\n")
-    log(f"done: {exe}  ({os.path.getsize(exe) / 1e6:.0f} MB, sha256 {digest})")
+    if os.path.isdir(artifact):
+        size = sum(os.path.getsize(os.path.join(dp, fn)) for dp, _, fns in os.walk(artifact) for fn in fns)
+        rel = os.path.relpath(exe, os.path.dirname(artifact))
+        with open(artifact + ".sha256", "w") as f:
+            f.write(f"{digest}  {rel}\n")
+    else:
+        size = os.path.getsize(artifact)
+        with open(artifact + ".sha256", "w") as f:
+            f.write(f"{digest}  {os.path.basename(artifact)}\n")
+    log(f"done: {artifact}  ({size / 1e6:.0f} MB, sha256 {digest})")
 
 
 if __name__ == "__main__":

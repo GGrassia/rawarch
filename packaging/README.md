@@ -1,12 +1,14 @@
 # Single-file executables
 
-One file per system, with Python, the libraries, the GUI, `licmt` and `zli` inside. Run without arguments (or
-double-click) for the GUI; with a command for the CLI:
+One file per system, with Python, the libraries, the GUI, `licmt` and `zli` inside. On macOS the file is wrapped in
+`Rawarch.app` (an app bundle with the same single-file executable inside `Contents/MacOS/`): double-click it (or put
+it in `/Applications`) for the GUI. Run without arguments for the GUI; with a command for the CLI:
 
 ```
 rawarch-1.2.0-windows-x64.exe                                  # GUI
 rawarch-1.2.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
 rawarch-1.2.0-linux-x64 verify ARCHIVE
+Rawarch.app/Contents/MacOS/Rawarch verify ARCHIVE             # macOS, from a terminal
 ```
 
 ## Building
@@ -20,8 +22,14 @@ PyInstaller does not cross-compile: each system is built on that system (Linux a
 | Linux x64, from Linux/macOS | `bash packaging/build-linux-docker.sh` | Docker |
 | Linux or macOS, natively | `bash packaging/build-unix.sh` | Python 3.12, C/C++ compiler, make, cmake, git |
 
-Results go to `dist/` in the rawarch project: `rawarch-<version>-<system>-<arch>[.exe]` and a `.sha256` file.
-Options, passed through by every script: `--licmt PATH`, `--zli PATH` (tools to bundle), `--no-test`.
+Results go to `dist/` in the rawarch project: `Rawarch.app` on macOS, `rawarch-<version>-<system>-<arch>[.exe]` on
+Windows/Linux, and a `.sha256` file (on macOS the hash of the executable inside the bundle). Options, passed through by
+every script: `--licmt PATH`, `--zli PATH` (tools to bundle), `--no-test`.
+
+`packaging/build-homebrew.sh` is the smaller entry point used by the Homebrew cask in
+[GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap): it creates a temporary virtualenv, installs the
+pinned build requirements, calls `build.py`, and removes its build files. It takes the Python, licmt and zli paths as
+arguments.
 
 What `build.py` does:
 
@@ -33,10 +41,12 @@ What `build.py` does:
    decode bit for bit on every other system.
 3. **PyInstaller `--onefile`**, versions pinned in `requirements-build.txt` (PySide6-Essentials only: QtCore, QtGui,
    QtWidgets).
-4. **Smoke test of the built file**, with only the bundled tools: `--version`; archive, verify and restore of
+4. **macOS bundle.** The one-file executable is wrapped in `Rawarch.app` (`Contents/MacOS/Rawarch`), with an
+   `Info.plist` and an ad-hoc signature. If `packaging/Rawarch.icns` exists, it becomes the app icon.
+5. **Smoke test of the built file**, with only the bundled tools: `--version`; archive, verify and restore of
    synthetic Bayer and X-Trans DNGs with both codecs, lossless (pixels compared) and q025; `--progress json` (what
    the GUI uses); a forced fallback to lossless; the GUI starts and stays up (Qt offscreen platform, nothing shown).
-5. **SHA-256** next to the executable.
+6. **SHA-256** next to the executable (on macOS next to `Rawarch.app`).
 
 ## Notes per system
 
@@ -46,10 +56,11 @@ What `build.py` does:
 - **Linux.** Built on Ubuntu 22.04 (glibc 2.35): runs on Ubuntu 22.04+, Debian 12+, Fedora 35+ and similar x86-64
   systems. The GUI needs the usual X11/Wayland libraries of a desktop install; on minimal systems Qt may ask for
   `libxcb-cursor0` (`sudo apt install libxcb-cursor0`). The CLI works without a display.
-- **macOS.** `bash packaging/build-unix.sh` on the Mac: builds licmt and zli there, then a single-file Unix
-  executable (Terminal; no `.app` bundle). Not code-signed or notarized: Gatekeeper blocks it the first time
-  (`xattr -d com.apple.quarantine rawarch-…-macos-arm64`, or right-click → Open). The executable runs on the
-  architecture it was built on (arm64 or x86-64).
+- **macOS.** `bash packaging/build-unix.sh` on the Mac builds licmt and zli there, then `dist/Rawarch.app` with a
+  single-file executable inside and an ad-hoc signature. If `packaging/Rawarch.icns` exists it is used as the icon.
+  Built locally it has no quarantine attribute and opens normally; if a `.app` is downloaded from the internet,
+  Gatekeeper blocks it on first launch unless it is signed with a Developer ID certificate and notarized. The app
+  runs on the architecture it was built on (arm64 on Apple Silicon, x86-64 on Intel).
 - **Start-up.** A single file unpacks itself to a temporary folder at every start, so it takes a few seconds before
   anything happens (the GUI runs each job as a second copy of itself, which unpacks again). The installed Python
   version has no such delay.

@@ -53,6 +53,26 @@ Il guadagno dipende molto da fotocamera e ISO:
 
 ## 2. Installazione
 
+### 2.1 macOS: app da Homebrew (consigliato)
+
+Su macOS l'app si installa con il cask del tap [GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap):
+
+```bash
+brew tap ggrassia/tap
+brew trust ggrassia/tap
+brew install --cask ggrassia/tap/rawarch
+```
+
+Il cask compila `Rawarch.app` **sul Mac dell'utente** dai sorgenti e la installa in `/Applications`: non serve Python né
+un comando da terminale. Poiché la compilazione è locale, l'app non ha la quarantena di Gatekeeper e si apre al doppio
+clic anche senza firma Developer ID. Compila per arm64 su Apple Silicon e per x86-64 su Intel. La prima installazione
+richiede qualche minuto (wheel da PyPI e compilazione di `zli`). Dettagli, aggiornamento, disinstallazione e pulizia
+della vecchia formula sono nel README del tap.
+
+Per lo sviluppo da sorgente, invece, segui le istruzioni qui sotto.
+
+### 2.2 Da sorgente
+
 Requisiti: Python ≥ 3.9, sistema a 64 bit: Windows, macOS o Linux. Serve almeno uno dei due compressori:
 
 - **licmt**: progetto separato (cartella `../licmt`). Va compilato (gcc o clang) e testato prima dell'uso.
@@ -85,12 +105,13 @@ versione prima di usarli, e ogni archivio registra le versioni di rawarch e del 
 
 **Esegui `make test` di licmt su ogni macchina e dopo ogni ricompilazione.** Controlla che questa compilazione produca esattamente gli stessi bit della versione di riferimento: è la garanzia che gli archivi creati su un computer si leggono su un altro (vedi §6.1).
 
-### 2.1 Eseguibile unico (senza installare Python)
+### 2.3 Eseguibile unico (senza installare Python)
 
-`packaging/` costruisce un solo file eseguibile per sistema, con dentro Python, le librerie, la GUI, `licmt` e `zli`:
-`rawarch-1.2.0-windows-x64.exe`, `rawarch-1.2.0-linux-x64`, `rawarch-1.2.0-macos-<arch>`. Senza argomenti (o con
-doppio clic) apre la GUI; con un comando (`archive`, `restore`, `verify`, `info`, `--version`) è la riga di comando:
-`rawarch-1.2.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025`.
+`packaging/` costruisce un eseguibile autonomo per sistema, con dentro Python, le librerie, la GUI, `licmt` e `zli`:
+`rawarch-1.2.0-windows-x64.exe`, `rawarch-1.2.0-linux-x64` e, su macOS, `Rawarch.app`. Senza argomenti (o con doppio
+clic) apre la GUI; con un comando (`archive`, `restore`, `verify`, `info`, `--version`) è la riga di comando:
+`rawarch-1.2.0-windows-x64.exe archive FOTO -o ARCHIVIO --mode q025` (su macOS:
+`Rawarch.app/Contents/MacOS/Rawarch archive FOTO -o ARCHIVIO`).
 
 ```
 powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
