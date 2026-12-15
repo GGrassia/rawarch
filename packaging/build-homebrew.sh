@@ -27,15 +27,9 @@ export PYTHONDONTWRITEBYTECODE=1
 unset PYTHONHOME PYTHONPATH PYTHONUSERBASE
 export PYTHONNOUSERSITE=1
 
-# Install the build dependencies into a private directory instead of a venv: creating a venv runs
-# ensurepip, which can fail inside the Homebrew cask sandbox/depending on the Python install.
-site="$base/site"
-# --use-deprecated=legacy-certs: pip's default macOS truststore backend crashes when
-# platform.mac_ver() returns an empty version (seen in VMs); certifi works everywhere.
-"$python" -m pip install --no-cache-dir --isolated --use-deprecated=legacy-certs \
-    --target "$site" --requirement "$here/requirements-build.txt"
-# PyInstaller reads platform.mac_ver()[0] at import; on some Macs (e.g. VMs) it returns an
-# empty version, so make sure Python reports one (also protects other build tools).
+# Some Macs/VMs report an empty macOS version from platform.mac_ver(): pip's
+# packaging.tags and PyInstaller crash parsing it, so make Python report a real one
+# for every build command (pip included).
 shim="$base/shim"
 mkdir -p "$shim"
 cat > "$shim/sitecustomize.py" <<'EOF'
@@ -63,6 +57,13 @@ def _mac_ver():
 
 platform.mac_ver = _mac_ver
 EOF
+
+# Install the build dependencies into a private directory instead of a venv: creating a venv runs
+# ensurepip, which can fail inside the Homebrew cask sandbox/depending on the Python install.
+site="$base/site"
+# --use-deprecated=legacy-certs: avoid pip's macOS truststore backend; certifi works everywhere.
+PYTHONPATH="$shim" "$python" -m pip install --no-cache-dir --isolated --use-deprecated=legacy-certs \
+    --target "$site" --requirement "$here/requirements-build.txt"
 export PYTHONPATH="$site:$shim"
 "$python" "$here/build.py" --licmt "$licmt" --zli "$zli"
 
