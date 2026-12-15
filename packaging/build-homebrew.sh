@@ -16,7 +16,7 @@ fi
 
 base="$project/build/homebrew"
 rm -rf "$base"
-mkdir -p "$base/home" "$base/tmp" "$base/cache" "$base/pip-cache"
+mkdir -p "$base/home" "$base/tmp" "$base/cache" "$base/pip-cache" "$base/site"
 export HOME="$base/home"
 export TMPDIR="$base/tmp"
 export XDG_CACHE_HOME="$base/cache"
@@ -24,11 +24,15 @@ export PIP_CACHE_DIR="$base/pip-cache"
 export PIP_CONFIG_FILE=/dev/null
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PYTHONDONTWRITEBYTECODE=1
+unset PYTHONHOME PYTHONPATH PYTHONUSERBASE
+export PYTHONNOUSERSITE=1
 
-venv="$base/venv"
-"$python" -m venv "$venv"
-"$venv/bin/python" -m pip install --no-cache-dir -r "$here/requirements-build.txt"
-"$venv/bin/python" "$here/build.py" --licmt "$licmt" --zli "$zli"
+# Install the build dependencies into a private directory instead of a venv: creating a venv runs
+# ensurepip, which can fail inside the Homebrew cask sandbox/depending on the Python install.
+site="$base/site"
+"$python" -m pip install --no-cache-dir --isolated --target "$site" -r "$here/requirements-build.txt"
+export PYTHONPATH="$site"
+"$python" "$here/build.py" --licmt "$licmt" --zli "$zli"
 
-# The app is self-contained: drop the build venv and PyInstaller work tree from Caskroom.
+# The app is self-contained: drop the build dependencies and PyInstaller work tree from Caskroom.
 rm -rf "$base" "$project/build/pyinstaller-macos"

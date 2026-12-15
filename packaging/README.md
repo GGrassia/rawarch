@@ -27,8 +27,8 @@ Windows/Linux, and a `.sha256` file (on macOS the hash of the executable inside 
 every script: `--licmt PATH`, `--zli PATH` (tools to bundle), `--no-test`.
 
 `packaging/build-homebrew.sh` is the smaller entry point used by the Homebrew cask in
-[GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap): it creates a temporary virtualenv, installs the
-pinned build requirements, calls `build.py`, and removes its build files. It takes the Python, licmt and zli paths as
+[GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap): it installs the pinned build requirements into a
+private directory, calls `build.py`, and removes its build files. It takes the Python, licmt and zli paths as
 arguments.
 
 What `build.py` does:
