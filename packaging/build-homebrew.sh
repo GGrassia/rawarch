@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds dist/Rawarch.app from this source tree, for the Homebrew cask preflight step.
-# Usage: packaging/build-homebrew.sh PYTHON LICMT ZLI
+# Usage: packaging/build-homebrew.sh PYTHON LICMT ZLI [EXPAT_LIB_DIR]
 # All build files and caches stay inside build/homebrew (the cask sandbox only allows writing the staged tree).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -8,6 +8,18 @@ project="$(dirname "$here")"
 python="${1:-python3.12}"
 licmt="${2:-licmt}"
 zli="${3:-zli}"
+
+# Python's pyexpat links the system libexpat, which on some macOS versions lacks symbols the
+# Homebrew Python bottle was built against. Prefer Homebrew's expat when it is present.
+expat_lib="${4:-}"
+if [ -z "$expat_lib" ]; then
+    for candidate in /opt/homebrew/opt/expat/lib /usr/local/opt/expat/lib; do
+        if [ -d "$candidate" ]; then expat_lib="$candidate"; break; fi
+    done
+fi
+if [ -n "$expat_lib" ] && [ -d "$expat_lib" ]; then
+    export DYLD_LIBRARY_PATH="$expat_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
 
 if /usr/bin/pgrep -x Rawarch >/dev/null 2>&1; then
     echo "Rawarch.app is running. Quit it (Cmd-Q), then run the Homebrew command again." >&2
