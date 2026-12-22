@@ -5,9 +5,9 @@ One file per system, with Python, the libraries, the GUI, `licmt` and `zli` insi
 it in `/Applications`) for the GUI. Run without arguments for the GUI; with a command for the CLI:
 
 ```
-rawarch-1.2.0-windows-x64.exe                                  # GUI
-rawarch-1.2.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
-rawarch-1.2.0-linux-x64 verify ARCHIVE
+rawarch-1.3.0-windows-x64.exe                                  # GUI
+rawarch-1.3.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
+rawarch-1.3.0-linux-x64 verify ARCHIVE
 Rawarch.app/Contents/MacOS/Rawarch verify ARCHIVE             # macOS, from a terminal
 ```
 

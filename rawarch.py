@@ -3,7 +3,7 @@
 rawarch - archiviazione compatta di file RAW (CR3, ARW, ...) con ripristino in DNG, e di TIFF (lossless, OpenZL) con
 ripristino in TIFF.
 
-  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050] [--codec openzl|licmt]
+  rawarch.py archive FILE_O_CARTELLE... -o CARTELLA_ARCHIVIO [--mode lossless|q025|q050|q100] [--codec openzl|licmt]
   rawarch.py restore ARCHIVI_O_CARTELLE... -o CARTELLA_RIPRISTINO
   rawarch.py verify  ARCHIVI_O_CARTELLE...
   rawarch.py info    ARCHIVIO
@@ -15,12 +15,12 @@ import argparse, base64, datetime, hashlib, io, json, logging, os, re, shutil, s
 import numpy as np
 
 FORMAT = "rawarch"
-FORMAT_VERSION = 3            # versione massima letta; il formato 1 (rawarch 1.0.x) resta leggibile
-RAW_FORMAT_VERSION = 2        # scritta per i RAW: rawarch 1.1.0 li legge ancora
+FORMAT_VERSION = 4            # versione massima letta; i formati 1-3 restano leggibili
+RAW_FORMAT_VERSION = 4        # scritta per i RAW: rawarch 1.2.x rifiuta il formato 4 invece di leggerlo male
 TIFF_FORMAT_VERSION = 3       # scritta per i TIFF: rawarch 1.1.x li rifiuta invece di leggerli male
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 LICT_SUPPORTED = {1}
-MODES = {"lossless": None, "q025": 0.25, "q050": 0.5}
+MODES = {"lossless": None, "q025": 0.25, "q050": 0.5, "q100": 1.0}
 MIN_STEP = 1  # passo minimo di quantizzazione in DN (anscombe_c1, lossy.min_step)
 CODECS = ("openzl", "licmt")  # il primo e' il predefinito
 CFA_SIZES = (2, 6)            # Bayer 2x2, Fujifilm X-Trans 6x6
@@ -29,7 +29,16 @@ ERROR_BANDS = ("<=0", "1-9", "10-99", "100-999", "1000+")
 ERROR_BAND_EDGES = (0.5, 9.5, 99.5, 999.5)
 BAND_MIN_SHARE = 0.005        # fasce con meno pixel di cosi' non contano per la "peggiore"
 # errore aggiunto massimo (sigma) nella fascia peggiore: oltre, il file viene archiviato in lossless
-LOSSY_LIMITS = {"q025": 0.11, "q050": 0.20}
+LOSSY_LIMITS = {"q025": 0.11, "q050": 0.20, "q100": 0.32}
+DITHER_ALGORITHM = "splitmix64_u24_subtractive"
+DITHER_INDEX = "row_major_sensor"       # i = y*W + x su raw.shape (sensore intero, margini inclusi), prima del padding
+DITHER_FEATURE = "dither_splitmix64_u24"
+SUPPORTED_FEATURES = {DITHER_FEATURE}
+SPLITMIX64_GAMMA = 0x9E3779B97F4A7C15
+SPLITMIX64_M1 = 0xBF58476D1CE4E5B9
+SPLITMIX64_M2 = 0x94D049BB133111EB
+U64_MASK = (1 << 64) - 1
+ZIP_DATE = (1980, 1, 1, 0, 0, 0)        # timestamp fisso delle voci ZIP: archivi riproducibili byte per byte
 OPENZL_LEVEL = 22             # livello massimo di OpenZL (stesso intervallo di zstd)
 OPENZL_PROFILE = "le-u16"
 ZL_MAGIC_BASE = 0xD7B1A5C0    # i frame OpenZL iniziano con base + versione del formato (little-endian)
@@ -717,6 +726,77 @@ def black_map(shape, top, left, pattern, black, r0=0, r1=None):
     return np.array(black, dtype=np.float64)[pat]
 
 
+# Dithering sottrattivo (formato 4): generatore SplitMix64 contro-based, identico su ogni piattaforma. Il seme e' il
+# primo uint64 big-endian dello SHA-256 del file originale; l'indice e' quello del sensore intero (raw.shape).
+def splitmix64(seed, i):
+    """Output di SplitMix64 per (seed, i) in aritmetica uint64 con wrap; e' lo stesso della sequenza con stato seed."""
+    z = (int(seed) + (int(i) + 1) * SPLITMIX64_GAMMA) & U64_MASK
+    z = ((z ^ (z >> 30)) * SPLITMIX64_M1) & U64_MASK
+    z = ((z ^ (z >> 27)) * SPLITMIX64_M2) & U64_MASK
+    return z ^ (z >> 31)
+
+
+def dither_scalar(seed, i):
+    """d_i scalare in (-0.5, 0.5): 24 bit alti di SplitMix64, esatti in double."""
+    return ((splitmix64(seed, i) >> 40) + 0.5) / 16777216.0 - 0.5
+
+
+def dither_array(seed, idx):
+    """Versione vettoriale (NumPy) di dither_scalar; idx e' l'indice row-major del sensore."""
+    with np.errstate(over="ignore"):
+        z = np.uint64(seed) + (np.asarray(idx, dtype=np.uint64) + np.uint64(1)) * np.uint64(SPLITMIX64_GAMMA)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(SPLITMIX64_M1)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(SPLITMIX64_M2)
+        z ^= z >> np.uint64(31)
+    return ((z >> np.uint64(40)).astype(np.float64) + 0.5) / 16777216.0 - 0.5
+
+
+def dither_seed_from_sha256(sha256_hex):
+    return int.from_bytes(bytes.fromhex(sha256_hex)[:8], "big")
+
+
+def format_dither_seed(seed):
+    return f"0x{int(seed):016x}"
+
+
+def parse_dither_seed(text):
+    if not isinstance(text, str) or not re.fullmatch(r"0[xX][0-9a-fA-F]{16}", text):
+        raise ValueError("lossy.dither.seed non valido nell'archivio (atteso 0x e 16 cifre esadecimali)")
+    return int(text, 16)
+
+
+def dither_spec(seed):
+    return {"algorithm": DITHER_ALGORITHM, "seed": format_dither_seed(seed), "index": DITHER_INDEX}
+
+
+def dither_seed_from_params(p):
+    """None se il manifesto non prevede dithering (campo assente o null); altrimenti il seme, dopo aver controllato
+    algoritmo e indice. Un algoritmo o indice sconosciuto viene rifiutato, mai ignorato."""
+    d = p.get("dither")
+    if d is None:
+        return None
+    if not isinstance(d, dict):
+        raise ValueError("lossy.dither non valido nell'archivio")
+    alg = d.get("algorithm")
+    if alg != DITHER_ALGORITHM:
+        raise ValueError(f"algoritmo di dithering sconosciuto nell'archivio: {alg!r}")
+    idx = d.get("index")
+    if idx != DITHER_INDEX:
+        raise ValueError(f"indice di dithering sconosciuto nell'archivio: {idx!r}")
+    return parse_dither_seed(d.get("seed"))
+
+
+def check_required_features(man):
+    """Rifiuta un archivio che richiede funzionalita' che questa versione non conosce."""
+    rf = man.get("required_features", [])
+    if not isinstance(rf, list) or not all(isinstance(x, str) for x in rf):
+        raise ValueError("required_features non valido nel manifesto")
+    unknown = [x for x in rf if x not in SUPPORTED_FEATURES]
+    if unknown:
+        raise ValueError("archivio non leggibile: richiede funzionalita' non supportate: " + ", ".join(unknown))
+    return rf
+
+
 # Trasformazioni lossy. "offset_v1" (rawarch 1.0.x, formato 1): T = (2/g)*sqrt(g*(S+o) + r); l'offset o entra anche
 # nel modello di rumore e vicino al nero il passo diventa molto piu' grande di k*sigma. "anscombe_c1" (formato 2):
 # radice per S >= 0, retta con lo stesso valore e la stessa pendenza in S = 0 sotto il nero; passo = k*sigma ovunque.
@@ -739,7 +819,7 @@ def lossy_forward(raw, top, left, pattern, black, white, g, r, k):
     return q.astype(np.uint16), {"g": g, "r": r, "k": k, "o": o, "qmin": qmin, "qsat": qsat}
 
 
-def lossy_inverse(idx, top, left, pattern, black, white, p):
+def lossy_inverse(idx, top, left, pattern, black, white, p, width=None):
     out = np.empty(idx.shape, dtype=np.uint16)
     for r0 in range(0, idx.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, idx.shape[0])
@@ -776,35 +856,58 @@ def anscombe_c1_inverse(T, g, r, k=1.0, m=0):
     return np.where(T >= T1, ((T * g / 2) ** 2 - r) / g, S1 + (T - T1) * s1)
 
 
-def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k, m=None):
-    """Trasformazione anscombe_c1 (vedi anscombe_c1), q = round(T/k): il passo e' k*sigma(S) a ogni livello,
-    anche al nero e sotto, ma mai sotto m DN (passi piu' fini degli interi costano bit senza aggiungere precisione)."""
+def lossy_forward_v2(raw, top, left, pattern, black, white, g, r, k, m=None, dither_seed=None):
+    """Trasformazione anscombe_c1 (vedi anscombe_c1), q = round(T/k + d) se dither_seed non e' None (dithering
+    sottrattivo, d = dither_array(seed, i)), altrimenti round(T/k): il passo e' k*sigma(S) a ogni livello, anche al
+    nero e sotto, ma mai sotto m DN (passi piu' fini degli interi costano bit senza aggiungere precisione)."""
     m = MIN_STEP if m is None else m
     q = np.empty(raw.shape, dtype=np.int32)
+    W = raw.shape[1]
+    sat = raw >= white
     for r0 in range(0, raw.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, raw.shape[0])
         S = raw[r0:r1].astype(np.float64) - black_map(raw.shape, top, left, pattern, black, r0, r1)
-        q[r0:r1] = np.round(anscombe_c1(S, g, r, k, m) / k)
-    sat = raw >= white
-    qmin = int(q.min())
-    qsat = int(q[~sat].max()) + 1 if (~sat).any() else int(q.max()) + 1
+        x = anscombe_c1(S, g, r, k, m) / k
+        if dither_seed is None:
+            q[r0:r1] = np.round(x)
+        else:
+            idx = np.arange(r0 * W, r1 * W, dtype=np.uint64).reshape(r1 - r0, W)
+            d = np.where(sat[r0:r1], 0.0, dither_array(dither_seed, idx))   # i saturi non vengono mai ditherizzati
+            q[r0:r1] = np.round(x + d)
+    if (~sat).any():
+        qmin = int(q[~sat].min())
+        qsat = int(q[~sat].max()) + 1
+    else:
+        qmin = int(q.min())
+        qsat = int(q.max()) + 1
     q[sat] = qsat
     q -= qmin
     if q.max() > 65535:
         raise ValueError("indici di quantizzazione fuori scala")
-    return q.astype(np.uint16), {"transform": "anscombe_c1", "g": g, "r": r, "k": k, "min_step": m,
-                                 "qmin": qmin, "qsat": qsat}
+    p = {"transform": "anscombe_c1", "g": g, "r": r, "k": k, "min_step": m, "qmin": qmin, "qsat": qsat}
+    if dither_seed is not None:
+        p["dither"] = dither_spec(dither_seed)
+    return q.astype(np.uint16), p
 
 
-def lossy_inverse_v2(idx, top, left, pattern, black, white, p):
+def lossy_inverse_v2(idx, top, left, pattern, black, white, p, width=None):
     """Inversa di anscombe_c1, in IEEE double nell'ordine scritto (la verifica confronta l'impronta SHA-256):
-    T = q*k, S = anscombe_c1_inverse(T), valore = clip(round(S + b), 0, white - 1); q == qsat -> white.
-    min_step assente vale 0 (nessun passo minimo)."""
+    con dither q_orig = q + qmin, T = (q_orig - d)*k, altrimenti T = q_orig*k; S = anscombe_c1_inverse(T),
+    valore = clip(round(S + b), 0, white - 1); q == qsat -> white. min_step assente vale 0 (nessun passo minimo).
+    width e' la larghezza del sensore (raw.shape[1]) per l'indice del dither, anche se idx e' il payload riempito."""
     out = np.empty(idx.shape, dtype=np.uint16)
+    W = idx.shape[1] if width is None else width
+    seed = dither_seed_from_params(p)
     for r0 in range(0, idx.shape[0], CHUNK):
         r1 = min(r0 + CHUNK, idx.shape[0])
         q = idx[r0:r1].astype(np.int64) + p["qmin"]
-        T = q.astype(np.float64) * p["k"]
+        if seed is None:
+            T = q.astype(np.float64) * p["k"]
+        else:
+            rows = np.arange(r0, r1, dtype=np.uint64)[:, None]
+            cols = np.arange(idx.shape[1], dtype=np.uint64)[None, :]
+            d = dither_array(seed, rows * np.uint64(W) + cols)
+            T = (q.astype(np.float64) - d) * p["k"]
         S = anscombe_c1_inverse(T, p["g"], p["r"], p["k"], p.get("min_step", 0))
         o = np.clip(np.round(S + black_map(idx.shape, top, left, pattern, black, r0, r1)), 0, white - 1)
         o[q == p["qsat"]] = white
@@ -1145,22 +1248,40 @@ def stage(report, name):
     report("stage", stage=name)
 
 
+def archive_created(st):
+    """Data dell'archivio deterministica: mtime dell'originale in UTC (stessa su ogni macchina/fuso orario)."""
+    return datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def zip_put(z, name, data=None, src=None):
+    """Voce ZIP con timestamp e permessi fissi: lo stesso contenuto da' gli stessi byte su ogni piattaforma."""
+    info = zipfile.ZipInfo(name, date_time=ZIP_DATE)
+    info.compress_type = zipfile.ZIP_STORED
+    info.external_attr = 0o644 << 16
+    with z.open(info, "w") as f:
+        if src is not None:
+            with open(src, "rb") as s:
+                shutil.copyfileobj(s, f, 1 << 20)
+        else:
+            f.write(data)
+
+
 def write_zip(tmp, manifest, meta, blobs, extra, comp):
     """Scrive l'archivio: manifesto, metadati, blocchi verbatim, voci JSON aggiuntive {nome: oggetto}, payload, README."""
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
-        z.writestr("metadata.json", json.dumps(meta, indent=1, ensure_ascii=False))
-        for name, b in blobs.items():
-            z.writestr("metadata_blobs/" + name, b)
-        for name, obj in extra.items():
-            z.writestr(name, json.dumps(obj, ensure_ascii=False))
-        z.write(comp, manifest["payload"]["file"])
+        zip_put(z, "manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False).encode("utf-8"))
+        zip_put(z, "metadata.json", json.dumps(meta, indent=1, ensure_ascii=False).encode("utf-8"))
+        for name in sorted(blobs):
+            zip_put(z, "metadata_blobs/" + name, blobs[name])
+        for name in sorted(extra):
+            zip_put(z, name, json.dumps(extra[name], ensure_ascii=False).encode("utf-8"))
+        zip_put(z, manifest["payload"]["file"], src=comp)
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
         if os.path.exists(src):
-            z.write(src, "LEGGIMI_rawarch.md")
+            zip_put(z, "LEGGIMI_rawarch.md", src=src)
 
 
-def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport):
+def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True):
     if is_tiff_source(path):
         return archive_tiff(path, outdir, mode, jobs, verify, codec, thumb, report)
     import rawpy
@@ -1197,18 +1318,19 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
         software.update(licmt=licmt_info()["version"], lict_bitstream=licmt_info()["bitstream"])
     else:
         software.update(zli=zli_info()["version"])
+    orig_sha = sha256_file(path)
     manifest = {
-        # sempre formato 2, anche lossless: rawarch 1.0.x lo rifiuta invece di decodificarlo male
+        # sempre formato 4, anche lossless: rawarch 1.2.x lo rifiuta invece di decodificarlo male
         "format": FORMAT, "format_version": RAW_FORMAT_VERSION, "mode": mode,
         "original": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
-                     "sha256": sha256_file(path)},
+                     "sha256": orig_sha},
         "raw": {"shape": [H0, W0], "visible_top_left_h_w": list(vis), "cfa_pattern": pattern, "cfa_repeat": [n, n],
                 "color_desc": "".join(chr(c) for c in desc), "black_levels": black, "white_level": white,
                 "color_matrix_xyz_to_cam": cmat, "camera_wb": wb, "flip": flip,
                 "sha256_pixels_original": sha256_array(raw)},
         "core_exif": core,
         "software": software,
-        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "created": archive_created(st),
     }
     os.makedirs(outdir, exist_ok=True)
     out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
@@ -1224,8 +1346,10 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
                 except ValueError as e:
                     fallback = f"stima del rumore non riuscita ({e})"
                 if fallback is None:
-                    payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode])
-                    final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params)
+                    seed = dither_seed_from_sha256(orig_sha) if dither else None
+                    payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode],
+                                                       dither_seed=seed)
+                    final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params, W0)
                     # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
                     err, bands = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0,
                                              pattern, black, gain, read)
@@ -1236,6 +1360,8 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
                     else:
                         manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4),
                                                  error_by_band=bands)
+                        if "dither" in params:
+                            manifest["required_features"] = [DITHER_FEATURE]
                 if fallback is not None:
                     # mai un archivio lossy fuori dai limiti promessi: si ripiega sul lossless e lo si dice
                     manifest["mode"] = "lossless"
@@ -1267,7 +1393,7 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     return out, st.st_size, os.path.getsize(out), dt, manifest.get("lossy", {}).get("added_error_sigma")
 
 
-def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport):
+def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True):
     """Archivio di formato 3 di un TIFF: sempre lossless, sempre OpenZL (una richiesta diversa viene registrata come
     fallback, o segnalata per il codec)."""
     import tifffile
@@ -1295,7 +1421,7 @@ def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=F
         "core_exif": core,
         "software": {"rawarch": __version__, "tifffile": tifffile.__version__, "numpy": np.__version__,
                      "zli": zli_info()["version"], "rawarch_format": TIFF_FORMAT_VERSION},
-        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "created": archive_created(st),
     }
     if mode != "lossless":
         reason = "le modalita' con perdita valgono solo per i RAW"
@@ -1338,6 +1464,9 @@ def decode_archive(path, jobs):
         man = json.loads(z.read("manifest.json"))
         if man.get("format") != FORMAT or man.get("format_version", 99) > FORMAT_VERSION:
             raise ValueError("archivio non riconosciuto o di versione piu' recente")
+        features = check_required_features(man)
+        if man["format_version"] < 4 and features:
+            raise ValueError("required_features non previsto nei formati precedenti al 4")
         if man.get("source", "raw") != "raw":
             if man.get("source") != "tiff" or man["format_version"] < 3:
                 raise ValueError(f"origine sconosciuta nell'archivio: {man.get('source')}")
@@ -1348,8 +1477,20 @@ def decode_archive(path, jobs):
                 raise RuntimeError("VERIFICA FALLITA: i pixel decodificati non corrispondono all'impronta salvata")
             return man, meta, {}, img
         if man["format_version"] >= 2 and man["mode"] != "lossless" and "transform" not in man.get("lossy", {}):
-            raise ValueError("archivio di formato 2 senza lossy.transform: manifesto non valido")
-        inverse = lossy_inverse_for(man["lossy"]) if man["mode"] != "lossless" else None
+            raise ValueError("archivio di formato 2 o superiore senza lossy.transform: manifesto non valido")
+        p = man["lossy"] if man["mode"] != "lossless" else None
+        has_dither = bool(p is not None and p.get("dither") is not None)
+        if has_dither:
+            if man["format_version"] < 4:
+                raise ValueError("dithering non previsto nei formati precedenti al 4")
+            if DITHER_FEATURE not in features:
+                raise ValueError("manifesto incoerente: lossy.dither senza dither_splitmix64_u24 in required_features")
+            seed = dither_seed_from_params(p)
+            if seed != dither_seed_from_sha256(man["original"]["sha256"]):
+                raise ValueError("manifesto incoerente: lossy.dither.seed non corrisponde a original.sha256")
+        elif DITHER_FEATURE in features:
+            raise ValueError("manifesto incoerente: required_features dichiara il dithering ma lossy.dither manca")
+        inverse = lossy_inverse_for(p) if p is not None else None
         with tempfile.TemporaryDirectory() as td:
             payload = decode_payload(z, man["payload"], jobs, td)
         meta = json.loads(z.read("metadata.json"))
@@ -1361,7 +1502,7 @@ def decode_archive(path, jobs):
         raw = payload[:H0, :W0]
     else:
         vt, vl, _, _ = R["visible_top_left_h_w"]
-        raw = inverse(payload, vt, vl, R["cfa_pattern"], R["black_levels"], R["white_level"], man["lossy"])[:H0, :W0]
+        raw = inverse(payload, vt, vl, R["cfa_pattern"], R["black_levels"], R["white_level"], man["lossy"], W0)[:H0, :W0]
     if sha256_array(raw) != R["sha256_pixels_payload"]:
         raise RuntimeError("VERIFICA FALLITA: i pixel decodificati non corrispondono all'impronta salvata")
     if man["mode"] == "lossless" and R["sha256_pixels_payload"] != R["sha256_pixels_original"]:
@@ -1604,7 +1745,8 @@ def cmd_archive(args, rep):
         rep.event("file", i=i, path=f, bytes=size)
         report = rep.for_file(i)
         try:
-            out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify, args.codec, args.thumbs, report)
+            out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify, args.codec, args.thumbs,
+                                               report, dither=not getattr(args, "no_dither", False))
         except Cancelled:
             rep.event("cancelled", i=i, path=f)
             rep.text("Interrotto: il file in corso non e' stato archiviato.", err=True)
@@ -1721,7 +1863,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("archive"); a.add_argument("inputs", nargs="+"); a.add_argument("-o", "--out", required=True)
     a.add_argument("--mode", choices=list(MODES), default="lossless",
-                   help="q025/q050 solo per i RAW: i TIFF sono sempre lossless")
+                   help="q025/q050/q100 solo per i RAW: i TIFF sono sempre lossless")
+    a.add_argument("--no-dither", action="store_true",
+                   help="non applica il dithering sottrattivo nelle modalita' q (predefinito: attivo)")
     a.add_argument("--codec", choices=CODECS, default=CODECS[0],
                    help="openzl: veloce, richiede zli (predefinito); licmt: compressione massima, lento, sperimentale, "
                         "solo RAW (i TIFF usano sempre openzl)")

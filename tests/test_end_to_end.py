@@ -4,7 +4,11 @@ End-to-end test for rawarch. Needs licmt (../licmt, ../dist/<os>, PATH or RAWARC
 (../openzl, ../dist/<os>, PATH or RAWARCH_ZLI). A codec whose tool is missing is reported as SKIPPED, and the run fails.
 
 Builds small synthetic DNGs with realistic sensor noise, then:
-  - for each codec and mode: archive -> verify -> restore -> check the restored DNG against the source;
+  - for each codec and mode (lossless, q025, q050, q100): archive -> verify -> restore -> check the restored DNG
+    against the source;
+  - dithering (format 4): known-answer values of SplitMix64/24-bit generator (scalar and NumPy), byte identity and
+    independence from row-block size/threads/codec, |T'-T| <= k/2 in the T domain and saturated pixels exactly white,
+    the bias test with and without dithering, refusal of unknown required_features and of unknown dither algorithms;
   - OpenZL payload transform (2x2 and 6x6 phase planes): exact round trip on arbitrary 16-bit data;
   - lossy transform anscombe_c1: knee and continuity (with and without min_step), monotonicity, error within one
     step, exact below a knee whose step is <= 1 DN, saturation;
@@ -18,7 +22,7 @@ Builds small synthetic DNGs with realistic sensor noise, then:
     request recorded as fallback; mixed RAW + TIFF folder from the CLI.
 Runs in about a minute.
 """
-import itertools, json, os, shutil, subprocess, sys, tempfile
+import itertools, json, os, shutil, subprocess, sys, tempfile, zipfile
 import numpy as np
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -111,7 +115,7 @@ def test_codecs(td, src, codecs):
     import tifffile
     orig = raw_visible(src)
     for codec in codecs:
-        for mode in ("lossless", "q025", "q050"):
+        for mode in ("lossless", "q025", "q050", "q100"):
             arcdir, outdir = os.path.join(td, f"arc_{codec}_{mode}"), os.path.join(td, f"dng_{codec}_{mode}")
             out, si, so, dt, err = rawarch.archive_one(src, arcdir, mode, 2, True, codec)
             man = rawarch.verify_one(out, 2, quiet=True)
@@ -120,9 +124,10 @@ def test_codecs(td, src, codecs):
             ok = back.shape == orig.shape
             if mode == "lossless":
                 ok &= bool(np.array_equal(back, orig))
+                ok &= "required_features" not in man and "lossy" not in man
                 detail = "pixels identical" if ok else "PIXELS DIFFER"
             else:
-                ok &= err is not None and err < (0.13 if mode == "q025" else 0.25)
+                ok &= err is not None and err < rawarch.LOSSY_LIMITS[mode]
                 ok &= bool(np.array_equal(back == 16383, orig == 16383))       # clipping preserved exactly
                 detail = f"added error {err:.3f} sigma, saturation preserved: {np.array_equal(back == 16383, orig == 16383)}"
             with tifffile.TiffFile(dng) as tf:
@@ -130,11 +135,18 @@ def test_codecs(td, src, codecs):
                 be = be and be.value
             ok &= be is not None and tuple(be) == (35, 100)                        # DNG tag passthrough
             P = man["payload"]
-            ok &= man["format_version"] == 2 and man["raw"]["cfa_repeat"] == [2, 2] and P["layout"] == "bayer2x2"
+            ok &= man["format_version"] == 4 and man["raw"]["cfa_repeat"] == [2, 2] and P["layout"] == "bayer2x2"
             ok &= P["shape"] == list(orig.shape)
             if mode != "lossless":
                 L = man["lossy"]
                 ok &= L["transform"] == "anscombe_c1" and L["min_step"] == 1 and "o" not in L and set(L["error_by_band"]) == set(rawarch.ERROR_BANDS)
+                ok &= man.get("required_features") == [rawarch.DITHER_FEATURE]
+                D = L.get("dither") or {}
+                ok &= D.get("algorithm") == rawarch.DITHER_ALGORITHM and D.get("index") == rawarch.DITHER_INDEX
+                ok &= D.get("seed") == rawarch.format_dither_seed(rawarch.dither_seed_from_sha256(man["original"]["sha256"]))
+                if mode == "q100":
+                    worst = rawarch.worst_band(L["error_by_band"])
+                    ok &= worst is not None and worst[1] <= LIMITS["q100"]
             if codec == "licmt":
                 ok &= P["codec"] == "licmt" and P["codec_version"] and P["lict_bitstream"] == 1
             else:
@@ -204,6 +216,132 @@ def test_lossy_transform():
     check("anscombe_c1: exact below the knee when its step is <= 1 DN", ok_x)
 
 
+def test_dither_kat():
+    """Known-answer values of the counter-based SplitMix64 generator, scalar and NumPy implementations."""
+    kat = ((0, 0, 0xe220a8397b1dcdaf, 0.38331082463264465),
+           (0, 1, 0x6e789e6aa1b965f4, -0.0684719979763031),
+           (0, 2, 0x06c45d188009454f, -0.4735662043094635),
+           (0, 1000, 0x2cfa2f23425329e1, -0.32430747151374817),
+           (0x0123456789ABCDEF, 0, 0x157a3807a48faa9d, -0.4161038100719452),
+           (0x0123456789ABCDEF, 123456789, 0x18173d3ff6c0ab6c, -0.4058953821659088))
+    ok = True
+    for seed, i, h, d in kat:
+        ds = rawarch.dither_scalar(seed, i)
+        da = float(rawarch.dither_array(seed, np.array([i], dtype=np.uint64))[0])
+        ok &= rawarch.splitmix64(seed, i) == h and ds == d and da == d
+    ii = np.arange(0, 2048, dtype=np.uint64)
+    for seed in (0, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF):
+        va = rawarch.dither_array(seed, ii)
+        vs = np.array([rawarch.dither_scalar(seed, int(x)) for x in ii])
+        ok &= bool(np.array_equal(va, vs)) and bool(np.all((va > -0.5) & (va < 0.5)))
+    check("dither generator: known-answer values, scalar == NumPy, values in (-0.5, 0.5)", ok)
+
+
+def test_dither_bounds():
+    """|T' - T| <= k/2 in the T domain for every unsaturated pixel and saturated pixels exactly white."""
+    ok_b = ok_s = True
+    white, black = 16383, 500
+    raw = np.arange(0, white + 1, dtype=np.uint16)[None, :]
+    sat = raw >= white
+    for (g, r), k in zip(NOISE_MODELS, (0.25, 0.5, 1.0)):
+        for seed in (0, 0x0123456789ABCDEF):
+            idx, p = rawarch.lossy_forward_v2(raw, 0, 0, [[0]], [black], white, g, r, k, 1, dither_seed=seed)
+            q = idx.astype(np.int64) + p["qmin"]
+            S = raw.astype(np.float64) - black
+            T = rawarch.anscombe_c1(S, g, r, k, 1)
+            ii = np.arange(raw.size, dtype=np.uint64).reshape(raw.shape)
+            d = rawarch.dither_array(seed, ii)
+            Tp = (q.astype(np.float64) - d) * k
+            ok_b &= bool(np.all(np.abs(Tp - T)[~sat] <= k / 2)) and bool(np.all(q[sat] == p["qsat"]))
+            dec = rawarch.lossy_inverse_v2(idx, 0, 0, [[0]], [black], white, p, raw.shape[1])
+            ok_s &= bool(np.all(dec[sat] == white))
+    check("dither: |T' - T| <= k/2 for every unsaturated pixel", ok_b)
+    check("dither: saturated pixels decode to exactly white, never dithered", ok_s)
+
+
+def test_dither_bias():
+    """Gradient sub-step in T: without dithering the mean error per band is systematically non-zero, with
+    subtractive dithering it is within 3*k/sqrt(12)/sqrt(n) in every band."""
+    k, seed = 1.0, 0x0123456789ABCDEF
+    N, nb = 160000, 16
+    T = np.linspace(10.0, 10.8, N)
+    idx = np.arange(N, dtype=np.uint64)
+    d = rawarch.dither_array(seed, idx)
+    Tp_no = np.round(T / k) * k
+    Tp_d = (np.round(T / k + d) - d) * k
+    bands = np.array_split(np.arange(N), nb)
+    m_no = np.array([float(np.mean(Tp_no[b] - T[b])) for b in bands])
+    m_d = np.array([float(np.mean(Tp_d[b] - T[b])) for b in bands])
+    tol = 3 * (k / np.sqrt(12)) / np.sqrt(len(bands[0]))
+    ok = bool(np.max(np.abs(m_no)) > 5 * tol) and bool(np.all(np.abs(m_d) < tol))
+    check("dither bias test: without dither systematic bias, with dither |mean| < 3*k/sqrt(12)/sqrt(n) in every band",
+          ok, f"max|mean| without {np.max(np.abs(m_no)):.4f}, with {np.max(np.abs(m_d)):.2e}, tol {tol:.4f}")
+
+
+def test_dither_independence(td, src, codecs):
+    """Dither depends only on seed and sensor pixel index: same archive bytes across runs, row-block sizes, jobs,
+    and same quantized pixels/lossy manifest across codecs."""
+    c = codecs[0]
+    out1, *_ = rawarch.archive_one(src, os.path.join(td, "d1"), "q050", 2, True, c)
+    out2, *_ = rawarch.archive_one(src, os.path.join(td, "d2"), "q050", 2, True, c)
+    out3, *_ = rawarch.archive_one(src, os.path.join(td, "d3"), "q050", 3, True, c)
+    ok = open(out1, "rb").read() == open(out2, "rb").read() == open(out3, "rb").read()
+    saved = rawarch.CHUNK
+    try:
+        rawarch.CHUNK = 7
+        out4, *_ = rawarch.archive_one(src, os.path.join(td, "d4"), "q050", 2, True, c)
+    finally:
+        rawarch.CHUNK = saved
+    ok &= open(out1, "rb").read() == open(out4, "rb").read()
+    m1 = rawarch.read_manifest(out1)
+    if len(codecs) > 1:
+        outb, *_ = rawarch.archive_one(src, os.path.join(td, "db"), "q050", 2, True, codecs[1])
+        mb = rawarch.read_manifest(outb)
+        ok &= m1["lossy"] == mb["lossy"] and m1["raw"]["sha256_pixels_payload"] == mb["raw"]["sha256_pixels_payload"]
+        ok &= bool(np.array_equal(rawarch.decode_archive(out1, 2)[3], rawarch.decode_archive(outb, 2)[3]))
+    outn, *_ = rawarch.archive_one(src, os.path.join(td, "dn"), "q050", 2, True, c, dither=False)
+    mn = rawarch.read_manifest(outn)
+    ok &= "dither" not in mn["lossy"] and "required_features" not in mn and mn["format_version"] == 4
+    check("dither independence: byte-identical archives (runs, CHUNK, jobs) and codec-independent pixels", ok)
+
+
+def test_dither_manifest_refusals(td, src, codec):
+    """Unknown required_features/dither algorithm and inconsistent dither manifests are refused with a clear message."""
+    out, *_ = rawarch.archive_one(src, os.path.join(td, "good"), "q050", 2, True, codec)
+
+    def mutate(name, fn):
+        dst = os.path.join(td, name)
+        with zipfile.ZipFile(out) as zin, zipfile.ZipFile(dst, "w") as zout:
+            for n in zin.namelist():
+                v = zin.read(n)
+                if n == "manifest.json":
+                    m = json.loads(v); fn(m); v = json.dumps(m).encode()
+                zout.writestr(n, v)
+        return dst
+
+    def refused(path, word):
+        try:
+            rawarch.decode_archive(path, 2)
+            return False, "accepted"
+        except ValueError as e:
+            return word in str(e), str(e)
+
+    ok, msg1 = refused(mutate("unknown_feature.rawa",
+                              lambda m: m.__setitem__("required_features", ["dither_splitmix64_u32"])),
+                       "non supportate")
+    ok &= msg1 and "dither_splitmix64_u32" in msg1
+    ok2, msg2 = refused(mutate("unknown_algo.rawa", lambda m: m["lossy"]["dither"].__setitem__("algorithm", "other")),
+                        "sconosciuto")
+    ok2 &= msg2 and "other" in msg2
+    def bad_seed(m):
+        m["lossy"]["dither"]["seed"] = "0x0000000000000000" if m["lossy"]["dither"]["seed"] != "0x0000000000000000" else "0x0000000000000001"
+    ok3, msg3 = refused(mutate("bad_seed.rawa", bad_seed), "non corrisponde")
+    ok4, msg4 = refused(mutate("missing_feature.rawa", lambda m: m.pop("required_features")), "incoerente")
+    ok_all = ok and ok2 and ok3 and ok4
+    check("dither manifest: unknown required_features/algorithm, wrong seed, missing feature refused",
+          ok_all, f"{msg1}; {msg2}; {msg3}; {msg4}")
+
+
 def band_errors(orig, back, black, g, r):
     """Independent of rawarch: RMS added error in sigma per level band above black, and pixel share."""
     a = orig.astype(np.float64); S = a - black
@@ -215,7 +353,7 @@ def band_errors(orig, back, black, g, r):
     return out
 
 
-LIMITS = {"q025": 0.11, "q050": 0.20}
+LIMITS = {"q025": 0.11, "q050": 0.20, "q100": 0.32}
 
 
 def test_dark_scene(td, codecs):
@@ -304,8 +442,8 @@ def test_fallback(td, src, codec):
         with rawpy.imread(path) as rp:
             orig = rp.raw_image.copy()
         ok = (man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q050" and "lossy" not in man
-              and err is None and len(warnings) == 1 and "lossless" in warnings[0]["message"]
-              and np.array_equal(back, orig))
+              and "required_features" not in man and err is None and len(warnings) == 1
+              and "lossless" in warnings[0]["message"] and np.array_equal(back, orig))
         check(f"fallback to lossless: {why}", ok, man.get("fallback", {}).get("reason", ""))
 
 
@@ -599,7 +737,7 @@ def test_tiff(td):
 
 
 def test_cli_mixed(td, src):
-    """One folder with a RAW and a TIFF, --mode q050: the RAW lossy (format 2), the TIFF lossless (format 3)."""
+    """One folder with a RAW and a TIFF, --mode q050: the RAW lossy (format 4), the TIFF lossless (format 3)."""
     import tifffile
     d = os.path.join(td, "mixed"); os.makedirs(d)
     shutil.copy2(src, os.path.join(d, "A.dng"))
@@ -609,7 +747,7 @@ def test_cli_mixed(td, src):
     ok = code == 0 and set(done) == {"A.dng", "B.tif"}
     ok &= ok and done["A.dng"]["mode"] == "q050" and done["B.tif"]["mode"] == "lossless" and done["B.tif"]["fallback"]["requested_mode"] == "q050"
     ma, mb = (rawarch.read_manifest(os.path.join(td, "mixed_arc", n)) for n in ("A.rawa", "B.rawa")) if ok else ({}, {})
-    ok &= ma.get("format_version") == 2 and mb.get("format_version") == 3
+    ok &= ma.get("format_version") == 4 and mb.get("format_version") == 3
     code, ev, _ = cli("restore", os.path.join(td, "mixed_arc"), "-o", os.path.join(td, "mixed_res"))
     ok &= code == 0 and sorted(os.listdir(os.path.join(td, "mixed_res"))) == ["A.dng", "B.tif"]
     check("cli: RAW + TIFF in one folder with --mode q050", ok, err.strip()[-300:] if not ok else "")
@@ -623,8 +761,14 @@ def main():
         test_transform()
         test_tiff_transform()
         test_lossy_transform()
+        test_dither_kat()
+        test_dither_bounds()
+        test_dither_bias()
         test_cfa_rejected(td)
         test_codecs(td, src, codecs)
+        if codecs:
+            test_dither_independence(td, src, codecs)
+            test_dither_manifest_refusals(td, src, codecs[0])
         test_dark_scene(td, codecs)
         test_xtrans(td, codecs)
         if codecs:

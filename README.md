@@ -1,12 +1,12 @@
 # Rawarch
 
-Rawarch archivia i file RAW delle fotocamere (Canon CR3, Sony ARW, Nikon NEF, Fujifilm RAF, DNG e altri) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee e programmi simili. Dalla versione 1.2.0 archivia anche i file **TIFF** (scansioni, esportazioni sviluppate, stack astronomici) in modalità lossless e li ripristina come TIFF con gli stessi pixel e gli stessi metadati.
+Rawarch archivia i file RAW delle fotocamere (Canon CR3, Sony ARW, Nikon NEF, Fujifilm RAF, DNG e altri) in archivi `.rawa` molto più piccoli e li ripristina come **DNG** pronti da sviluppare in Lightroom, Capture One, darktable, RawTherapee e programmi simili. Dalla versione 1.2.0 archivia anche i file **TIFF** (scansioni, esportazioni sviluppate, stack astronomici) in modalità lossless e li ripristina come TIFF con gli stessi pixel e gli stessi metadati. Dalla 1.3.0 le modalità con perdita usano il dithering sottrattivo (predefinito) e c'è la modalità `q100`.
 
 Rawarch si usa dall'app macOS **Rawarch.app** (interfaccia grafica) oppure da riga di comando. Ogni archivio viene decompresso e verificato automaticamente prima di essere scritto con il nome definitivo: un file `.rawa` presente è un archivio già verificato.
 
 ## Caratteristiche principali
 
-- Compressione **lossless** bit per bit oppure modalità **q025** e **q050** con perdita controllata e limitata.
+- Compressione **lossless** bit per bit oppure modalità **q025**, **q050** e **q100** con perdita controllata e limitata, con dithering sottrattivo predefinito.
 - Due codec: **OpenZL** (predefinito, veloce) e **licmt** (compressione massima, molto più lento).
 - RAW e TIFF nello stesso strumento, con ripristino in DNG o TIFF.
 - Verifica SHA-256 dei pixel durante la scrittura, con i comandi `verify` e `restore`.
@@ -177,7 +177,7 @@ python3 rawarch.py archive /foto/panoramica_via_lattea -o /archivio/pano --mode 
 python3 rawarch.py archive /scansioni/rullino_12 -o /archivio/rullino_12 --thumbs
 ```
 
-Nelle cartelle vengono presi i RAW (`.cr3`, `.cr2`, `.arw`, `.nef`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`, `.srw`) e i TIFF (`.tif`, `.tiff`). Con `--mode q025`/`q050` su una cartella mista i RAW vengono quantizzati e i TIFF archiviati in lossless, con un AVVISO.
+Nelle cartelle vengono presi i RAW (`.cr3`, `.cr2`, `.arw`, `.nef`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`, `.srw`) e i TIFF (`.tif`, `.tiff`). Con `--mode q025`/`q050`/`q100` su una cartella mista i RAW vengono quantizzati e i TIFF archiviati in lossless, con un AVVISO.
 
 Il codec predefinito è `openzl` (dalla 1.1.0; nelle versioni 1.0.x era `licmt`, l'unico disponibile). Per la compressione massima: `--codec licmt`.
 
@@ -230,15 +230,17 @@ Ci sono due compressori (`--codec`), da scegliere in base al tempo a disposizion
 | `openzl` (predefinito) | **pochi secondi** per foto | buona | `zli` (OpenZL, Meta) |
 | `licmt` | **minuti** per foto (lavori notturni) | massima; sperimentale | `licmt` (progetto affiancato) |
 
-Tre modalità (`--mode`), utilizzabili con entrambi i codec:
+Quattro modalità (`--mode`), utilizzabili con entrambi i codec:
 
 | Modalità | Cosa conserva | Uso consigliato |
 |---|---|---|
 | `lossless` | i pixel raw **identici bit per bit** a quelli dell'originale | tutto ciò che non vuoi toccare nemmeno di un bit |
-| `q025` | pixel quantizzati con passo 0,25 σ del rumore (rumore totale +0,5%) | archivio con riduzione forte, differenza non percepibile |
-| `q050` | pixel quantizzati con passo 0,5 σ del rumore (rumore totale +1,9%) | archivio con riduzione massima |
+| `q025` | pixel quantizzati con passo 0,25 σ del rumore (rumore totale +0,5%; dithering predefinito) | archivio con riduzione forte, differenza non percepibile |
+| `q050` | pixel quantizzati con passo 0,5 σ del rumore (rumore totale +1,9%; dithering predefinito) | archivio con riduzione massima |
+| `q100` | pixel quantizzati con passo 1,0 σ del rumore (dithering predefinito; errore RMS ≈ 0,289σ) | riduzione ancora maggiore, per consultazione; limite 0,32σ |
 
-Le modalità `q025` e `q050` sono **con perdita**: ciò che scartano non si recupera più.
+Le modalità `q025`, `q050` e `q100` sono **con perdita**: ciò che scartano non si recupera più. Il dithering sottrattivo
+è attivo per difetto in tutte e tre; `--no-dither` lo disattiva (per confronti e misure).
 
 ## Risultati misurati
 
@@ -252,6 +254,8 @@ Misure sui file di prova (anteprime incorporate rimosse, metadati conservati):
 | DJI DNG (100 MP, ISO 100) | 121,2 MB | 107,3 MB (−11%) | 40,6 MB (−66%) | 112,9 MB (−7%) | 67,6 MB (−44%) | 54,9 MB (−55%) |
 
 Misure della versione 1.1.0 (formato RAW invariato in 1.2.0; ombre corrette, passo minimo di 1 DN). Le misure su NEF e RAF X-T1 e il confronto con la 1.0.2 sono nel [CHANGELOG](CHANGELOG.md).
+
+Nella 1.3.0 (dithering predefinito, OpenZL, stessi due file ARW da 33 MP): `q050` passa da 18,38 a 19,29 MB (Sony `DSC09167.ARW`) e da 17,47 a 17,56 MB (`_DSC0499.ARW`), con errore per fascia invariato (≤ 0,19σ); `q100` dà 13,91 e 14,39 MB con errore massimo per fascia 0,30σ (limite 0,32σ, teoria 0,289σ). Tabelle complete nel CHANGELOG.
 
 Tempi con 8 core, verifica inclusa: openzl circa 6 s per foto (22 s il DNG DJI da 121 MB, misure su Windows); licmt 92 s per l'ARW (Linux). `q025` con licmt sul CR3: 24,7 MB, il 49% del lossless.
 
@@ -274,7 +278,7 @@ Il guadagno dipende molto da fotocamera e ISO:
 
 ### TIFF
 
-- **Solo lossless, solo OpenZL.** Le modalità `q` si basano sul modello di rumore di un sensore raw lineare. Un TIFF sviluppato (con gamma, demosaicizzato, magari ripulito dal rumore) non lo segue. Se chiedi `q025`/`q050` il TIFF viene archiviato in lossless e il manifesto lo registra (`fallback`). Con `--codec licmt` i TIFF usano comunque openzl.
+- **Solo lossless, solo OpenZL.** Le modalità `q` si basano sul modello di rumore di un sensore raw lineare. Un TIFF sviluppato (con gamma, demosaicizzato, magari ripulito dal rumore) non lo segue. Se chiedi `q025`/`q050`/`q100` il TIFF viene archiviato in lossless e il manifesto lo registra (`fallback`). Con `--codec licmt` i TIFF usano comunque openzl.
 - **Cosa si accetta:** un'immagine per file, in scala di grigi o RGB, a 8, 16, 32 o 64 bit, interi (con o senza segno) o float, con qualunque compressione leggibile (nessuna, LZW, ZIP, JPEG...), a strisce o a riquadri, BigTIFF compresi.
 - **Cosa si rifiuta**, con un errore e senza toccare niente: TIFF con più pagine o immagini ridotte, livelli Photoshop (salva il file appiattito), canali alfa o maschere, CMYK, Lab, a palette. Niente viene scartato in silenzio.
 - **Cosa torna:** un TIFF con lo stesso nome, gli stessi pixel (verificati con l'impronta SHA-256, bit per bit anche nei float) e gli stessi tag: EXIF, GPS, profilo ICC, XMP, IPTC, risorse Photoshop, risoluzione, orientamento. Il file però è **non compresso** e con un'altra disposizione interna, quindi è più grande dell'originale se questo era compresso. Se serve, ricomprimilo con un qualunque programma lossless.
@@ -356,16 +360,17 @@ Per conservare le modifiche: archivia anche il catalogo di Lightroom, oppure esp
 - **Dentro il DNG**, tutti i metadati originali sono incorporati nel campo `DNGPrivateData`, ma i programmi ne leggono solo una parte.
 - **Visibili in Lightroom** sono solo: fotocamera, numero di serie, data e ora di scatto, tempo, diaframma, ISO, focale, obiettivo, autore e copyright. **Il GPS non viene scritto in forma leggibile nel DNG** (resta in `metadata.json`).
 
-### Modalità con perdita (`q025`, `q050`)
+### Modalità con perdita (`q025`, `q050`, `q100`)
 
 - Sono **irreversibili**. L'archivio indica sempre la modalità usata (`info`), e lo stesso vale per il campo ImageDescription del DNG.
+- **Dithering sottrattivo** (dalla 1.3.0, formato 4, attivo per difetto in tutte le modalità `q`): prima di arrotondare, a ogni pixel viene aggiunto un valore pseudo-casuale in (−0,5, 0,5) di passo, derivato da SplitMix64 dal seme (i primi 8 byte dello SHA-256 del file originale) e dall'indice del pixel nel sensore; in decodifica lo stesso valore viene sottratto. L'errore di quantizzazione resta entro ±k/2 ma diventa uniforme e indipendente dall'immagine, senza bias né bande nelle zone sfumate; è ciò che rende utilizzabile il passo più grosso di `q100` (1 σ, errore RMS teorico 0,289σ). Il generatore è specificato in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md) con valori di test; lo stesso file archiviato due volte con le stesse versioni dà archivi identici byte per byte. `--no-dither` disattiva il dithering. Nelle ombre profonde, dove il passo è 1 DN, l'arrotondamento agli interi domina comunque (atteso, non un difetto).
 - Nelle modalità `q`, anche i pixel fuori dall'immagine (bordi mascherati, padding dei Sony) vengono quantizzati e possono cambiare: non sono immagine e non finiscono nel DNG ripristinato. L'errore aggiunto riportato si riferisce solo all'area visibile.
-- **Ombre profonde negli archivi creati prima della 1.1.0.** Fino alla 1.0.2 la trasformazione usava un offset che entrava anche nel modello di rumore: vicino al nero il passo era molto più grande del previsto. Misurato su un Nikon D3S a ISO 3200 in `q050`: 1,28σ al nero o sotto e 0,74σ tra 1 e 9 DN sopra il nero, invece di circa 0,15σ; l'errore medio riportato (0,52σ su quel file) lo nascondeva solo in parte. Le scene scure (astrofotografia, notturni) sono le più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia) e i file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
-- Il modello di rumore viene stimato automaticamente su ogni file, e l'errore aggiunto viene misurato fascia per fascia. Se la stima fallisce (immagini senza zone uniformi, file anomali) o se una fascia con almeno lo 0,5% dei pixel supera il limite (0,11σ in `q025`, 0,20σ in `q050`), quel file viene archiviato in **lossless**, con un AVVISO e la riga `OK` che termina con "in lossless invece di q025/q050". Nessun archivio lossy esce dai limiti; il manifesto registra la modalità richiesta e il motivo (`fallback`).
+- **Ombre profonde negli archivi creati prima della 1.1.0.** Fino alla 1.0.2 la trasformazione usava un offset che entrava anche nel modello di rumore: vicino al nero il passo era molto più grande del previsto. Misurato su un Nikon D3S a ISO 3200 in `q050`: 1,28σ al nero o sotto e 0,74σ tra 1 e 9 DN sopra il nero, invece di circa 0,15σ; l'errore medio riportato (0,52σ su quel file) lo nascondeva solo in parte. Le scene scure (astrofotografia, notturni) sono le più colpite. Dalla 1.1.0 il passo è k·σ a ogni livello (≤ 0,20σ in `q050` e ≤ 0,11σ in `q025` in ogni fascia; ≤ 0,32σ in `q100` dalla 1.3.0) e i file `q` sono più grandi, soprattutto quelli scuri (vedi CHANGELOG). Gli archivi vecchi si leggono esattamente come prima e non vengono riscritti: se hai ancora gli originali di foto scure archiviate in `q025`/`q050`, ricreali.
+- Il modello di rumore viene stimato automaticamente su ogni file, e l'errore aggiunto viene misurato fascia per fascia. Se la stima fallisce (immagini senza zone uniformi, file anomali) o se una fascia con almeno lo 0,5% dei pixel supera il limite (0,11σ in `q025`, 0,20σ in `q050`, 0,32σ in `q100`), quel file viene archiviato in **lossless**, con un AVVISO e la riga `OK` che termina con "in lossless invece di q025/q050/q100". Nessun archivio lossy esce dai limiti; il manifesto registra la modalità richiesta e il motivo (`fallback`).
 - I pixel saturi restano esattamente saturi, così la ricostruzione delle alte luci in Lightroom si comporta come sull'originale.
 - Per astrofotografia scientifica (fotometria, calibrazione con dark e flat) usa `lossless`. Per panoramiche e immagini estetiche, `q025` è indistinguibile.
 - Il rumore aggiunto è proporzionale a quello già presente, quindi resta invisibile anche con stretch e sviluppi molto spinti. Misurato sui file di prova sviluppati con +4 e +7 EV: rumore nelle ombre aumentato al massimo dello 0,4% in `q025` e dell'1,5% in `q050` (fino al 6,7% con la 1.0.2); le differenze dall'originale sono grana fine e uniforme, senza bande né macchie. Fai comunque una prova con il tuo flusso di lavoro (denoise AI incluso) prima di convertire un intero archivio.
-- Dove il passo calcolato sarebbe sotto 1 DN (sensori con rumore di lettura molto basso, soprattutto in `q025`) il passo resta di 1 DN: quei pixel, i più scuri, vengono conservati esattamente.
+- Dove il passo calcolato sarebbe sotto 1 DN (sensori con rumore di lettura molto basso, soprattutto in `q025`) il passo resta di 1 DN: quei pixel, i più scuri, vengono conservati esattamente e l'arrotondamento agli interi domina comunque l'errore (con o senza dithering).
 - **DNG DJI.** I pixel di questi DNG sono già elaborati nel drone (valori a passi di 3 DN, rumore correlato tra pixel vicini): la stima del rumore legge meno rumore di quello reale, quindi il passo è più fine del previsto e i file `q` un po' più grandi, mai peggiori. Alcuni pixel superano il livello di bianco dichiarato (65535 contro 62400): nelle modalità `q` diventano esattamente il bianco, che è comunque il valore a cui ogni programma li taglia.
 
 ### Integrità e backup
@@ -393,12 +398,12 @@ Rawarch **non sostituisce un backup**. Un singolo byte corrotto in un `.rawa` re
 - Il formato è volutamente semplice: ZIP, JSON e un flusso compresso (documentato in `licmt.c`, oppure un frame OpenZL; la trasformazione è descritta in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md)).
 - Per **ripristinare** servono solo Python, `numpy` e `licmt` o `zli` (`pidng` è incluso; il TIFF lo scrive rawarch stesso). `rawpy`, `tifffile` e `imagecodecs` servono solo per archiviare.
 - Conserva le cartelle `rawarch` e `licmt` (sorgenti inclusi) e il programma `zli` usato insieme agli archivi, oppure annota le versioni usate: ogni archivio le registra nel manifesto. `licmt.c` è C standard, tra i linguaggi con più probabilità di essere ancora compilabili fra 10-20 anni. OpenZL è un progetto open source di Meta (licenza BSD): conserva anche i sorgenti della versione usata (tag `v0.3.0`).
-- Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo licmt, trasformazione lossy `offset_v1`), 2 = rawarch ≥ 1.1.0 (codec, disposizione dei pixel e trasformazione lossy `anscombe_c1` registrati nel manifesto), 3 = TIFF (rawarch ≥ 1.2.0). Rawarch 1.2.0 legge tutti e tre e scrive i RAW ancora in formato 2; le versioni 1.0.x rifiutano i formati 2 e 3, le 1.1.x il formato 3.
+- Il campo `format_version` nel manifesto permette di riconoscere le versioni del formato: 1 = rawarch 1.0.x (solo licmt, trasformazione lossy `offset_v1`), 2 = rawarch 1.1.0–1.2.0 (codec, disposizione dei pixel e trasformazione lossy `anscombe_c1` registrati nel manifesto), 3 = TIFF (rawarch ≥ 1.2.0), 4 = RAW di rawarch ≥ 1.3.0 (dithering sottrattivo e `required_features`). Rawarch 1.3.0 legge tutti e quattro e scrive i RAW in formato 4 e i TIFF in formato 3; le versioni 1.0.x rifiutano i formati 2–4, le 1.1.x i formati 3–4, le 1.2.x il formato 4.
 
 ## Come funziona
 
 1. **Lettura.** LibRaw (tramite `rawpy`) decodifica il mosaico completo (Bayer 2×2 o X-Trans 6×6); i metadati vengono letti direttamente dal file.
-2. **Solo per `q025` e `q050`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25 o 0,5. Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde, ma non scende mai sotto 1 DN: i valori raw sono interi, e un passo più fine costerebbe bit senza conservare nulla in più.
+2. **Solo per `q025`, `q050` e `q100`.** Il rumore del file viene stimato confrontando coppie di pixel vicini dello stesso colore (orizzontali, verticali o diagonali; nel Bayer i due verdi di ogni quadrato 2×2) nelle zone uniformi, secondo il modello σ² = g·S + r. Ogni pixel viene poi trasformato in modo che il suo rumore valga 1 (trasformazione di Anscombe generalizzata; sotto il nero prosegue come retta con la stessa pendenza) e arrotondato con un passo di 0,25, 0,5 o 1,0, con dithering sottrattivo (predefinito). Il passo resta sempre una frazione fissa del rumore del pixel stesso, anche nelle ombre più profonde, ma non scende mai sotto 1 DN: i valori raw sono interi, e un passo più fine costerebbe bit senza conservare nulla in più.
 3. **Compressione (`licmt`).** Il mosaico viene diviso in riquadri da 512×512, ciascuno compresso in modo indipendente su un core diverso. In ogni riquadro, separazione nei quattro piani colore, previsione di ogni pixel tramite una decina di predittori combinati (minimi quadrati adattivi), modelli di probabilità contestuali e codifica aritmetica. Per X-Trans licmt usa la stessa modalità a 2×2: misurata, è la più efficace anche su quel mosaico.
    **Compressione (`openzl`).** I piani di fase del mosaico (4 per il Bayer, 36 per X-Trans) vengono messi uno sotto l'altro; ogni riga viene sostituita dalla differenza con la riga precedente, e le differenze vengono codificate in zigzag (numeri piccoli, positivi o negativi, diventano numeri piccoli). Tutto è esattamente invertibile. Il risultato passa a OpenZL al livello massimo (22), con il profilo per numeri a 16 bit.
 4. **Verifica.** Decompressione completa e confronto dell'impronta SHA-256 dei pixel.

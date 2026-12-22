@@ -34,12 +34,13 @@ CODECS = {
 MODES = {
     "lossless": ("Lossless", "Raw pixels kept bit for bit."),
     "q025": ("q025", "Rounds pixel values at 0.25 σ of the sensor noise (+0.5 % noise): not visible."),
-    "q050": ("q050", "Rounds pixel values at 0.5 σ of the sensor noise (+1.9 % noise): smallest files."),
+    "q050": ("q050", "Rounds pixel values at 0.5 σ of the sensor noise (+1.9 % noise): very small files."),
+    "q100": ("q100", "Rounds pixel values at 1.0 σ of the sensor noise (RMS ≈ 0.29 σ, dithered): maximum reduction."),
 }
 # Typical archive size / original size, measured on a Sony ARW (low ISO) and a Canon CR3 (ISO 4000).
 # Real results depend a lot on camera and ISO: shown with "≈" only.
-RATIO = {("openzl", "lossless"): 0.85, ("openzl", "q025"): 0.50, ("openzl", "q050"): 0.41,
-         ("licmt", "lossless"): 0.75, ("licmt", "q025"): 0.40, ("licmt", "q050"): 0.30}
+RATIO = {("openzl", "lossless"): 0.85, ("openzl", "q025"): 0.50, ("openzl", "q050"): 0.41, ("openzl", "q100"): 0.34,
+         ("licmt", "lossless"): 0.75, ("licmt", "q025"): 0.40, ("licmt", "q050"): 0.30, ("licmt", "q100"): 0.24}
 STAGES = {"read": "reading", "thumbnail": "thumbnail", "noise": "noise model", "encode": "compressing",
           "write": "writing", "verify": "verifying", "decode": "decoding"}
 # Share of a file's time already spent when a stage starts: moves the bar during long files (licmt: minutes each).

@@ -1,8 +1,65 @@
 # Changelog — rawarch
 
 Versions follow semantic versioning for the *tool*. The *archive format* has its own version number
-(`format_version` in each archive's manifest: 1 = rawarch 1.0.x, 2 = RAW archives of rawarch ≥ 1.1.0, 3 = TIFF
-archives of rawarch ≥ 1.2.0). Readers must keep supporting every format version for which archives exist.
+(`format_version` in each archive's manifest: 1 = rawarch 1.0.x, 2 = RAW archives of rawarch 1.1.0–1.2.0, 3 = TIFF
+archives of rawarch ≥ 1.2.0, 4 = RAW archives of rawarch ≥ 1.3.0). Readers must keep supporting every format version
+for which archives exist.
+
+## 1.3.0 — 2026-12-22
+Subtractive dithering for the lossy modes and the new `q100` mode (1.0 σ). RAW archives are format **4**, which
+rawarch 1.2.x refuses instead of misreading; format 1/2 archives (including format 2 without dithering) decode
+exactly as before. TIFF archives remain format 3. rawarch 1.3.0 reads formats 1–4.
+
+### Dithering (format 4)
+- **On by default in every q mode** (`q025`, `q050`, `q100`); `--no-dither` turns it off. Applied in the
+  variance-stabilized domain T, before rounding and before any codec layout: encode
+  `q = round_half_even(T/k + d_i)`, decode `T' = (q − d_i)·k` then the Part A inverse, round to integer DN and clip.
+  The error in T stays within ±k/2, now uniform and uncorrelated with the image (RMS k/√12: 0.144σ at q050, 0.289σ
+  at q100), removing bias and banding in faint smooth areas. Saturated pixels (`raw ≥ white`) are never dithered and
+  still decode to exactly white; `qmin` is computed after dithering over unsaturated pixels only.
+- **Generator (bit-exact everywhere, counter-based SplitMix64, 64-bit wrapping):** for sensor pixel index
+  `i = y·W + x` on the full `raw.shape` array (masked margins included, before payload padding), seed = first 8 bytes
+  of the original file's SHA-256 as big-endian uint64, `z = seed + (i+1)·0x9E3779B97F4A7C15`, two SplitMix64 mixing
+  steps, `h = z XOR (z >> 31)`, `d_i = ((h >> 40) + 0.5)/2^24 − 0.5` (top 24 bits, exact in double). Known-answer
+  values (seed 0, i = 0/1/2/1000; seed `0x0123456789ABCDEF`, i = 0/123456789) and the full normative definition are
+  in [`docs/ARCHIVE_FORMAT.md`](docs/ARCHIVE_FORMAT.md). Scalar and NumPy implementations agree bit for bit.
+- **Manifest and compatibility:** `lossy.dither = {"algorithm": "splitmix64_u24_subtractive", "seed": "0x…16 hex…",
+  "index": "row_major_sensor"}` and top-level `required_features = ["dither_splitmix64_u24"]` when dithering is used.
+  Missing `dither` or `"dither": null` means none. Readers refuse unknown `required_features`, unknown dither
+  algorithm/index, a malformed seed or one not matching `original.sha256`, and inconsistent manifests; unknown
+  features are refused with a clear message before decoding.
+- **Reproducibility:** `created` is now the original file's mtime in UTC and ZIP entries have fixed timestamps, so the
+  same original archived twice with the same tool versions gives byte-identical `.rawa` files. The output is
+  independent of row-block size, thread count and codec (quantized indices, manifest `lossy` block and decoded pixels
+  are identical; codec changes only the compressed payload).
+
+### New mode q100
+- Step 1.0 σ (`k = 1.0`), dithered by default; fallback to lossless above **0.32σ** in the worst band (≥ 0.5 % of the
+  pixels), in continuity with 0.11σ for q025 and 0.20σ for q050. No sample file below fell back.
+- CLI/help, GUI mode selector and documentation updated; `--no-dither` added for comparisons.
+
+### Measured (OpenZL, default codec, verification included)
+Two real ARW files available on this machine (all sample files present); sizes in MB, added error and per-band RMS
+error in σ (bands are those of `lossy.error_by_band`; worst band counts only bands with ≥ 0.5 % of pixels). Dithering
+costs 0.5–4.9 % in size at q050; q100 is 18–28 % smaller than dithered q050.
+
+| File | Mode | Size MB | mean σ | ≤0 DN | 1–9 | 10–99 | 100–999 | 1000+ |
+|---|---|---|---|---|---|---|---|---|
+| Sony ARW 33 MP (`DSC09167.ARW`) | q050 no dither | 18.38 | 0.1372 | 0.0000 | 0.1743 | 0.1468 | 0.1445 | 0.1442 |
+| | q050 dither | 19.29 | 0.1373 | 0.0000 | 0.1743 | 0.1473 | 0.1447 | 0.1438 |
+| | q100 (dither) | 13.91 | 0.2737 | 0.0041 | 0.3041 | 0.2904 | 0.2889 | 0.2875 |
+| Sony ARW 33 MP (`_DSC0499.ARW`) | q050 no dither | 17.47 | 0.1447 | 0.0000 | 0.2174 | 0.1461 | 0.1449 | 0.1443 |
+| | q050 dither | 17.56 | 0.1448 | 0.0000 | 0.1859 | 0.1490 | 0.1448 | 0.1445 |
+| | q100 (dither) | 14.39 | 0.2889 | 0.1021 | 0.3006 | 0.2913 | 0.2889 | 0.2887 |
+
+- q100 worst band with ≥ 0.5 % pixels: 0.290/0.291σ (limit 0.32σ); theory k/√12 = 0.289σ. Every band, including the
+  smallest ones, is ≤ 0.32σ on both files.
+- Bias test: synthetic sub-step gradient in T at k = 1 without dither has max |band mean| 0.475; with dithering
+  6.3·10⁻³, below the 3·k/√12/√n tolerance (8.7·10⁻³) in every band. Generator KATs pass in scalar and NumPy.
+- Tests added to `tests/test_end_to_end.py` (KAT, T-domain error bound, saturated pixels, bias, q100 per-band limits,
+  byte-identical archives across runs/CHUNK/jobs, codec-independent pixels, manifest refusals) and
+  `tests/test_compat.py` / `tests/fixtures/format2_q050.rawa` (format 2 without dither decodes to its stored
+  fingerprint; format 1 fixtures unchanged). Sources and verification notes: `docs/ARCHIVE_FORMAT.md`.
 
 ## 1.2.0 — 2026-12-02
 TIFF sources. RAW archives are unchanged and still written as format 2, so rawarch 1.1.x keeps reading them; TIFF
