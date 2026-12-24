@@ -10,7 +10,7 @@ RUN apt-get update \
  && add-apt-repository -y ppa:deadsnakes/ppa \
  && apt-get update \
  && apt-get install -y --no-install-recommends python3.12 python3.12-venv python3.12-dev \
-        build-essential make cmake git binutils \
+        build-essential make cmake git binutils file \
         libgl1 libegl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3 \
         libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-render0 \
         libxcb-shape0 libxcb-xkb1 libxcb-util1 libxkbcommon-x11-0 \
@@ -19,3 +19,9 @@ COPY requirements-build.txt /tmp/requirements-build.txt
 RUN python3.12 -m venv /opt/venv \
  && /opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-build.txt
 ENV RAWARCH_BUILD_WORK=/tmp/rawarch-build
+# appimagetool for build.py --appimage, pinned and checked. No FUSE in a container: AppImages (appimagetool itself and
+# the built one, in the smoke test) extract themselves and run instead of mounting.
+ADD https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage /opt/appimagetool
+RUN echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  /opt/appimagetool" | sha256sum -c - \
+ && chmod +x /opt/appimagetool
+ENV APPIMAGETOOL=/opt/appimagetool APPIMAGE_EXTRACT_AND_RUN=1

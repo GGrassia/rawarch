@@ -97,11 +97,16 @@ Controlla che non sia più avanzato niente: `brew list --versions rawarch` non d
 
 ### Windows e Linux
 
-Per Windows e Linux non ci sono release precompilate ufficiali. Il repository include gli script in `packaging/` che costruiscono un eseguibile singolo con Python, le librerie, la GUI, `licmt` e `zli` inclusi:
+Le [release su GitHub](https://github.com/GGrassia/rawarch/releases) contengono i file pronti, ciascuno con la sua impronta `.sha256`:
+
+- **Windows x64:** `rawarch-<versione>-windows-x64.exe`. Doppio clic per la GUI, da terminale è la CLI. Non è firmato: SmartScreen può avvisare la prima volta ("Ulteriori informazioni" → "Esegui comunque").
+- **Linux x64:** `rawarch-<versione>-linux-x64.AppImage` (consigliato per il desktop: parte subito, con icona e voce di menu se lo integri con il tuo gestore di AppImage) oppure `rawarch-<versione>-linux-x64`, eseguibile singolo. Dopo il download: `chmod +x FILE`. Servono glibc 2.35 o successiva (Ubuntu 22.04+, Debian 12+, Fedora 35+); l'AppImage senza FUSE si avvia con `--appimage-extract-and-run`.
+
+Il repository include anche gli script in `packaging/` che costruiscono gli stessi file, con Python, le librerie, la GUI, `licmt` e `zli` inclusi:
 
 ```
 powershell -ExecutionPolicy Bypass -File packaging\build-windows.ps1       # Windows
-powershell -ExecutionPolicy Bypass -File packaging\build-linux-docker.ps1  # Linux, da Windows con Docker Desktop
+powershell -ExecutionPolicy Bypass -File packaging\build-linux-docker.ps1  # Linux, da Windows con Docker Desktop (--appimage per l'AppImage)
 bash packaging/build-linux-docker.sh                                       # Linux, da Linux/macOS con Docker
 bash packaging/build-unix.sh                                               # sul sistema stesso (Linux o macOS)
 ```
@@ -185,7 +190,7 @@ Per ogni file stampa dimensione prima e dopo, tempo e, nelle modalità `q`, l'er
 
 - `--thumbs`: accanto a ogni archivio scrive `NOME.rawa.jpg` (1024 px, ruotata, con data di scatto, fotocamera e riferimento all'archivio negli EXIF). Permette di sfogliare l'archivio con qualunque programma di foto senza ripristinare nulla.
 - `--delete-originals`: dopo che l'archivio di un file è stato verificato, sposta il RAW originale nel **Cestino** (non lo cancella definitivamente). Non si può usare con `--no-verify`. Attenzione: su chiavette USB e dischi di rete Windows non ha un Cestino e il file viene cancellato davvero.
-- `--skip-existing`: salta i file il cui archivio esiste già; serve a riprendere un lavoro interrotto.
+- **Archivi già presenti** (dalla 1.3.1): un archivio esistente non viene mai sostituito. Se `NOME.rawa` contiene già lo stesso file archiviato con le stesse impostazioni (versione del formato, codec, modalità, dithering), il file viene saltato: rilanciare il comando riprende un lavoro interrotto. Con impostazioni diverse il nuovo archivio prende un nome che le riporta, `NOME_<ozl|licmt>_<ll|q025|q050|q100>[_nodither].rawa` (es. `IMG_0001_ozl_q050.rawa`), e `NOME.rawa` resta com'è. `--skip-existing` è accettato ma per `archive` non serve più.
 - Se due file di origine produrrebbero lo stesso archivio (es. `IMG_0001.CR3` e `IMG_0001.ARW` nella stessa cartella di destinazione), il comando si ferma prima di iniziare.
 
 #### Ripristinare (RAW in DNG, TIFF in TIFF)
@@ -196,7 +201,9 @@ python3 rawarch.py restore /archivio/2026-06-14 -o /lavoro/2026-06-14 --keep-tre
 python3 rawarch.py restore /archivio/2026-06-14/IMG_0001.rawa -o .
 ```
 
-Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Un TIFF torna con il nome dell'originale (`scansione_01.tif`) e la sua data di modifica. Il codec giusto viene scelto in automatico in base all'archivio. Anche qui valgono `--keep-tree` e `--skip-existing`.
+Il DNG prende il nome dell'originale (`IMG_0001.dng`) e la sua data di modifica. Un TIFF torna con il nome dell'originale (`scansione_01.tif`) e la sua data di modifica. Il codec giusto viene scelto in automatico in base all'archivio. Un archivio con le impostazioni nel nome dà un file con lo stesso nome (`IMG_0001_ozl_q050.rawa` → `IMG_0001_ozl_q050.dng`). Anche qui valgono `--keep-tree` e `--skip-existing` (salta i file già ripristinati).
+
+Un file esistente non viene mai sovrascritto (dalla 1.3.1): se il nome di destinazione esiste già, per esempio ripristinando nella cartella degli originali, il file ripristinato si chiama `restored_NOME` (`restored_IMG_0001.dng`, `restored_scansione_01.tif`). Se esistono già entrambi, quel file viene segnalato come errore e lasciato com'è.
 
 #### Verificare un archivio (senza ripristinarlo)
 

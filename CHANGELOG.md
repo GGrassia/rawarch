@@ -5,6 +5,32 @@ Versions follow semantic versioning for the *tool*. The *archive format* has its
 archives of rawarch ≥ 1.2.0, 4 = RAW archives of rawarch ≥ 1.3.0). Readers must keep supporting every format version
 for which archives exist.
 
+## 1.3.1 — 2026-12-24
+Existing files are never overwritten, also when the output folder is the input folder. Archive format unchanged
+(RAW format 4, TIFF format 3): archives of 1.3.0 and 1.3.1 are interchangeable.
+
+### Fixed
+- **`restore` overwrote existing files without warning**, including the originals when restoring into their folder:
+  a TIFF always (same name), a DNG original on case-insensitive file systems (`DJI_0001.DNG`). If the destination name
+  exists, the file is now restored as `restored_NAME` (`restored_IMG_0001.dng`); if that exists too, the file is
+  reported as an error and nothing is replaced. With `--skip-existing`, a destination that is the archived original
+  itself (same size and SHA-256 as in the manifest) does not count as already restored.
+- **`archive` replaced an existing `.rawa`** when run again without `--skip-existing`, for example a lossless archive
+  with a lossy one. Now an existing archive of the same original with the same settings (format version, codec,
+  requested mode, dithering) is skipped, also without `--skip-existing`; with different settings the new archive is
+  written as `NAME_<ozl|licmt>_<ll|q025|q050|q100>[_nodither].rawa` and `NAME.rawa` is left as it is. A different file
+  with the same name also goes to the settings name; if that is taken too, it is an error. Restoring such an archive
+  gives `NAME_ozl_q050.dng`, so it does not collide with the restore of `NAME.rawa`.
+- The final rename of an archive or restored file refuses an existing destination, and a failed write leaves no
+  `.partial` behind.
+
+### Packaging
+- Windows build: the GUI smoke test stopped the GUI with `os.killpg`, which does not exist on Windows; now `taskkill /T`.
+- Linux: `--appimage` (`build.py`, `build-linux-docker.*`) also builds `rawarch-<version>-linux-x64.AppImage` from a
+  PyInstaller one-folder build (no unpacking at every start), with icon and desktop entry, smoke-tested like the
+  single-file executable. appimagetool 1.9.1 is pinned by SHA-256 in `Dockerfile.linux`.
+- README: download section for the Windows and Linux release files.
+
 ## 1.3.0 — 2026-12-22
 Subtractive dithering for the lossy modes and the new `q100` mode (1.0 σ). RAW archives are format **4**, which
 rawarch 1.2.x refuses instead of misreading; format 1/2 archives (including format 2 without dithering) decode

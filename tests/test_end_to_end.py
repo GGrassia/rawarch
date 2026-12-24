@@ -16,13 +16,14 @@ Builds small synthetic DNGs with realistic sensor noise, then:
   - X-Trans (6x6) DNG: lossless round trip, noise model, lossy limits, restored CFA pattern; CFA check;
   - thumbnail sidecar (.rawa.jpg) with date and archive reference;
   - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel;
+  - output folder = input folder: no original or archive is ever replaced (restored_NAME, NAME_<codec>_<mode>.rawa);
   - TIFF sources (format 3, OpenZL only): 8/16/32/64-bit integer and float, grey and RGB, compressed, tiled,
     planar, big-endian, BigTIFF: identical pixels and tags after restore; EXIF/GPS/Interoperability IFDs, ICC and XMP
     copied byte for byte (little- and big-endian); refusals (alpha, pages, CMYK, palette, Photoshop layers); lossy
     request recorded as fallback; mixed RAW + TIFF folder from the CLI.
 Runs in about a minute.
 """
-import itertools, json, os, shutil, subprocess, sys, tempfile, zipfile
+import hashlib, itertools, json, os, shutil, subprocess, sys, tempfile, zipfile
 import numpy as np
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -488,10 +489,13 @@ def test_cli(td, src, codec):
 
     with open(os.path.join(shoot, "A.dng"), "ab") as f:
         f.write(b"\0")                                   # same name, different content
-    code, ev, _ = cli("archive", shoot, "-o", arc, "--codec", codec, "--keep-tree", "--skip-existing", "--no-recursive")
-    errs = [e for e in ev if e["event"] == "error"]
-    check("cli --skip-existing refuses a different file with the same name", code == 1 and len(errs) == 1
-          and ev[0]["total"] == 1, errs[0]["message"] if errs else "")
+    before = sha(os.path.join(arc, "A.rawa"))
+    code, ev, err = cli("archive", shoot, "-o", arc, "--codec", codec, "--keep-tree", "--no-recursive")
+    variant = os.path.join(arc, f"A_{rawarch.CODEC_TAGS[codec]}_ll.rawa")
+    check("cli: a different file with the same name gets the name with the settings, A.rawa untouched",
+          code == 0 and ev[0]["total"] == 1 and sha(os.path.join(arc, "A.rawa")) == before and os.path.exists(variant)
+          and [e["out"] for e in ev if e["event"] == "done"] == [variant], err.strip()[-300:])
+    os.remove(variant)
 
     shutil.copy2(src, os.path.join(sub, "A.dng"))
     code, ev, _ = cli("archive", shoot, "-o", os.path.join(base, "flat2"), "--codec", codec)
@@ -753,6 +757,73 @@ def test_cli_mixed(td, src):
     check("cli: RAW + TIFF in one folder with --mode q050", ok, err.strip()[-300:] if not ok else "")
 
 
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def test_same_folder(td, src, codec):
+    """Output folder = input folder. archive: same original and same settings (format version included) is skipped,
+    other settings go to NAME_<codec>_<mode>.rawa and no archive is replaced. restore: an existing file (the original)
+    is never replaced, the DNG/TIFF is written as restored_NAME."""
+    import tifffile
+    d = os.path.join(td, "same"); os.makedirs(d)
+    shutil.copy2(src, os.path.join(d, "shot.dng"))
+    tifffile.imwrite(os.path.join(d, "scan.tif"), np.arange(120 * 160 * 3, dtype=np.uint16).reshape(120, 160, 3),
+                     compression="zlib")
+    c = rawarch.CODEC_TAGS[codec]
+    snap = lambda: {n: sha(os.path.join(d, n)) for n in sorted(os.listdir(d))}
+    def run(*a):
+        code, ev, err = cli(*a)
+        return code, {os.path.basename(e["path"]): e for e in ev if e["event"] in ("done", "skip", "error")}, err
+
+    orig = snap()
+    code, r, err = run("archive", d, "-o", d, "--codec", codec)
+    check("same folder: archive", code == 0 and sorted(os.listdir(d)) == ["scan.rawa", "scan.tif", "shot.dng", "shot.rawa"],
+          err.strip()[-300:])
+    first = snap()
+
+    code, r, _ = run("archive", d, "-o", d, "--codec", codec)
+    check("same folder: same settings skipped (without --skip-existing)",
+          code == 0 and {e["event"] for e in r.values()} == {"skip"} and snap() == first)
+
+    code, r, err = run("archive", d, "-o", d, "--codec", codec, "--mode", "q050")
+    ok = code == 0 and r["shot.dng"]["event"] == "done" and r["shot.dng"]["out"] == os.path.join(d, f"shot_{c}_q050.rawa")
+    ok &= r["scan.tif"]["event"] == "skip"                 # a TIFF is always lossless: same settings
+    ok &= all(snap()[n] == first[n] for n in first)
+    check("same folder: other mode -> shot_<codec>_q050.rawa, shot.rawa untouched", ok, err.strip()[-300:])
+
+    code, r, _ = run("archive", d, "-o", d, "--codec", codec, "--mode", "q050", "--no-dither")
+    check("same folder: --no-dither -> shot_<codec>_q050_nodither.rawa",
+          code == 0 and r["shot.dng"].get("out") == os.path.join(d, f"shot_{c}_q050_nodither.rawa"))
+    code, r, _ = run("archive", d, "-o", d, "--codec", codec, "--mode", "q050")
+    check("same folder: the settings-named archive is skipped too", code == 0 and r["shot.dng"]["event"] == "skip")
+
+    # an older archive with otherwise identical settings is not "the same": the format version counts
+    m = rawarch.read_manifest(os.path.join(d, "shot.rawa"))
+    have = rawarch.archive_settings(dict(m, format_version=m["format_version"] - 1))
+    check("same folder: a different format version is not the same settings",
+          not rawarch.same_settings(have, rawarch.requested_settings(os.path.join(d, "shot.dng"), "lossless", codec, True)))
+
+    archived = snap()
+    code, r, err = run("restore", d, "-o", d)
+    after = snap()
+    ok = code == 0 and all(after[n] == orig[n] for n in orig)
+    ok &= {"restored_shot.dng", "restored_scan.tif", f"shot_{c}_q050.dng", f"shot_{c}_q050_nodither.dng"} <= set(after)
+    ok &= np.array_equal(tifffile.imread(os.path.join(d, "restored_scan.tif")), tifffile.imread(os.path.join(d, "scan.tif")))
+    check("same folder: restore never replaces the originals (restored_NAME)", ok, err.strip()[-300:])
+
+    code, r, _ = run("restore", d, "-o", d, "--skip-existing")
+    check("same folder: restore --skip-existing skips what is already restored",
+          code == 0 and {e["event"] for e in r.values()} == {"skip"} and snap() == after)
+    code, r, _ = run("restore", d, "-o", d)               # NAME and restored_NAME both exist: an error, no overwrite
+    now = snap()
+    check("same folder: restore again fails without replacing anything",
+          code == 1 and r["shot.rawa"]["event"] == "error" and r["scan.rawa"]["event"] == "error"
+          and all(now[n] == after[n] for n in after) and all(after[n] == archived[n] for n in archived)
+          and not any(".partial" in n for n in now))
+
+
 def main():
     sys.stdout.reconfigure(errors="replace")              # messages with σ on a non-UTF-8 console
     codecs = [c for c in rawarch.CODECS if available(c)]
@@ -775,6 +846,8 @@ def main():
             test_fallback(td, src, codecs[0])
             test_thumbnail(td, src, codecs[-1])
             test_cli(td, src, codecs[-1])
+        if "openzl" in codecs:                              # the TIFF in the folder needs zli
+            test_same_folder(td, src, codecs[-1])
         if "openzl" in codecs:
             test_tiff(td)
             test_cli_mixed(td, src)

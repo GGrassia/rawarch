@@ -133,17 +133,16 @@ def check_tools(licmt, zli):
 
 
 # --------------------------------------------------------------- PyInstaller
-def build(licmt, zli, name):
-    import PyInstaller.__main__
+def pyinstaller_args(licmt, zli, name, onefile=True, distpath=None, workpath=None):
     sep = os.pathsep
     args = [
         os.path.join(HERE, "rawarch_app.py"),
-        "--onefile", "--console", "--noconfirm", "--clean",
+        "--onefile" if onefile else "--onedir", "--console", "--noconfirm", "--clean",
         "--name", name,
         "--paths", PROJECT,
-        "--distpath", os.path.join(PROJECT, "dist"),
-        "--workpath", WORK,
-        "--specpath", WORK,
+        "--distpath", distpath or os.path.join(PROJECT, "dist"),
+        "--workpath", workpath or WORK,
+        "--specpath", workpath or WORK,
         "--add-binary", f"{os.path.abspath(licmt)}{sep}tools",
         "--add-binary", f"{os.path.abspath(zli)}{sep}tools",
         "--add-data", f"{os.path.join(PROJECT, 'README.md')}{sep}.",            # copied into every archive
@@ -159,7 +158,12 @@ def build(licmt, zli, name):
         # one file for both uses: from a terminal it is a normal console program; double-clicked, the console it
         # would own is hidden at once and only the GUI window shows
         args += ["--hide-console", "hide-early"]
-    PyInstaller.__main__.run(args)
+    return args
+
+
+def build(licmt, zli, name):
+    import PyInstaller.__main__
+    PyInstaller.__main__.run(pyinstaller_args(licmt, zli, name))
     out = os.path.join(PROJECT, "dist", name + EXE)
     if not os.path.isfile(out):
         fail(f"PyInstaller did not produce {out}")
@@ -212,6 +216,39 @@ def bundle_macos(exe):
     run([codesign, "--force", "--sign", "-", app])
     run([codesign, "--verify", "--deep", "--strict", app])
     return target_exe, app
+
+
+def build_appimage(licmt, zli):
+    """Linux AppImage: a PyInstaller one-folder build (no unpacking at every start) in an AppDir with AppRun, a
+    .desktop entry and the icon, packed by appimagetool (APPIMAGETOOL, else on PATH; see Dockerfile.linux)."""
+    import PyInstaller.__main__
+    tool = os.environ.get("APPIMAGETOOL") or shutil.which("appimagetool")
+    if not tool:
+        fail("appimagetool not found (set APPIMAGETOOL or put it on PATH; the Docker image has it)")
+    appdir = os.path.join(WORK, "Rawarch.AppDir")
+    shutil.rmtree(appdir, ignore_errors=True)
+    lib = os.path.join(appdir, "usr", "lib")
+    os.makedirs(lib)
+    PyInstaller.__main__.run(pyinstaller_args(licmt, zli, "rawarch", onefile=False, distpath=lib,
+                                              workpath=os.path.join(WORK, "onedir")))
+    with open(os.path.join(appdir, "AppRun"), "w", newline="\n") as f:
+        f.write('#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/lib/rawarch/rawarch" "$@"\n')
+    os.chmod(os.path.join(appdir, "AppRun"), 0o755)
+    with open(os.path.join(appdir, "rawarch.desktop"), "w", newline="\n") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Rawarch\n"
+                "Comment=Compact archiving of camera RAW files with restore to DNG\n"
+                "Exec=rawarch %F\nIcon=rawarch\nTerminal=false\nCategories=Graphics;Photography;\n")
+    from PIL import Image
+    with Image.open(os.path.join(HERE, APP_NAME + ".icns")) as im:          # opens the largest size
+        im.convert("RGBA").resize((256, 256), Image.LANCZOS).save(os.path.join(appdir, "rawarch.png"))
+    os.symlink("rawarch.png", os.path.join(appdir, ".DirIcon"))
+    out = os.path.join(PROJECT, "dist", f"rawarch-{version()}-linux-{arch()}.AppImage")
+    if os.path.exists(out):
+        os.remove(out)
+    run([tool, "--no-appstream", appdir, out], env=dict(os.environ, ARCH=platform.machine()))
+    if not os.path.isfile(out):
+        fail(f"appimagetool did not produce {out}")
+    return out
 
 
 # ---------------------------------------------------------------- smoke test
@@ -300,6 +337,11 @@ def smoke_test(exe):
     time.sleep(12)
     if p.poll() is not None:
         fail(f"the GUI exited at once (code {p.returncode}):\n{p.stdout.read().decode('utf-8', 'replace')}")
+    if os.name == "nt":                                   # no process groups: kill the whole tree with taskkill
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        p.wait()
+        log("ok  GUI starts")
+        return
     try:
         os.killpg(p.pid, signal.SIGTERM)
         p.wait(timeout=10)
@@ -316,7 +358,10 @@ def main():
     ap.add_argument("--licmt", help="licmt executable to bundle (default: ../dist/<system>/, else built)")
     ap.add_argument("--zli", help="zli (OpenZL CLI) to bundle (default: ../dist/<system>/, else downloaded/built)")
     ap.add_argument("--no-test", action="store_true", help="skip the smoke test of the built executable")
+    ap.add_argument("--appimage", action="store_true", help="Linux: also build an AppImage (needs appimagetool)")
     a = ap.parse_args()
+    if a.appimage and SYSTEM != "linux":
+        fail("--appimage is for Linux only")
     name = APP_NAME if SYSTEM == "macos" else f"rawarch-{version()}-{SYSTEM}-{arch()}"
     licmt, zli = find_licmt(a.licmt), find_zli(a.zli)
     for t in (licmt, zli):
@@ -337,6 +382,14 @@ def main():
         with open(artifact + ".sha256", "w") as f:
             f.write(f"{digest}  {os.path.basename(artifact)}\n")
     log(f"done: {artifact}  ({size / 1e6:.0f} MB, sha256 {digest})")
+    if a.appimage:
+        img = build_appimage(licmt, zli)
+        if not a.no_test:
+            smoke_test(img)
+        digest = sha256(img)
+        with open(img + ".sha256", "w") as f:
+            f.write(f"{digest}  {os.path.basename(img)}\n")
+        log(f"done: {img}  ({os.path.getsize(img) / 1e6:.0f} MB, sha256 {digest})")
 
 
 if __name__ == "__main__":

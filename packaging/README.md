@@ -5,9 +5,9 @@ One file per system, with Python, the libraries, the GUI, `licmt` and `zli` insi
 it in `/Applications`) for the GUI. Run without arguments for the GUI; with a command for the CLI:
 
 ```
-rawarch-1.3.0-windows-x64.exe                                  # GUI
-rawarch-1.3.0-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
-rawarch-1.3.0-linux-x64 verify ARCHIVE
+rawarch-1.3.1-windows-x64.exe                                  # GUI
+rawarch-1.3.1-windows-x64.exe archive PHOTOS -o ARCHIVE --mode q025
+rawarch-1.3.1-linux-x64 verify ARCHIVE
 Rawarch.app/Contents/MacOS/Rawarch verify ARCHIVE             # macOS, from a terminal
 ```
 
@@ -24,7 +24,8 @@ PyInstaller does not cross-compile: each system is built on that system (Linux a
 
 Results go to `dist/` in the rawarch project: `Rawarch.app` on macOS, `rawarch-<version>-<system>-<arch>[.exe]` on
 Windows/Linux, and a `.sha256` file (on macOS the hash of the executable inside the bundle). Options, passed through by
-every script: `--licmt PATH`, `--zli PATH` (tools to bundle), `--no-test`.
+every script: `--licmt PATH`, `--zli PATH` (tools to bundle), `--no-test`, and on Linux `--appimage`, which also
+builds `rawarch-<version>-linux-<arch>.AppImage` (step 7 below).
 
 `packaging/build-homebrew.sh` is the smaller entry point used by the Homebrew cask in
 [GGrassia/homebrew-tap](https://github.com/GGrassia/homebrew-tap): it installs the pinned build requirements into a
@@ -47,6 +48,10 @@ What `build.py` does:
    synthetic Bayer and X-Trans DNGs with both codecs, lossless (pixels compared) and q025; `--progress json` (what
    the GUI uses); a forced fallback to lossless; the GUI starts and stays up (Qt offscreen platform, nothing shown).
 6. **SHA-256** next to the executable (on macOS next to `Rawarch.app`).
+7. **AppImage** (Linux, `--appimage`). A PyInstaller one-folder build in an AppDir with `AppRun`, a desktop entry and a
+   256 px icon made from `Rawarch.icns`, packed by `appimagetool` (`$APPIMAGETOOL`, or on `PATH`; the Docker image
+   has appimagetool 1.9.1, SHA-256 checked). appimagetool downloads the AppImage runtime itself. The AppImage goes
+   through the same smoke test and gets its own `.sha256`.
 
 ## Notes per system
 
@@ -55,7 +60,8 @@ What `build.py` does:
   The file is not code-signed: SmartScreen may warn the first time ("More info" → "Run anyway").
 - **Linux.** Built on Ubuntu 22.04 (glibc 2.35): runs on Ubuntu 22.04+, Debian 12+, Fedora 35+ and similar x86-64
   systems. The GUI needs the usual X11/Wayland libraries of a desktop install; on minimal systems Qt may ask for
-  `libxcb-cursor0` (`sudo apt install libxcb-cursor0`). The CLI works without a display.
+  `libxcb-cursor0` (`sudo apt install libxcb-cursor0`). The CLI works without a display. The AppImage starts faster
+  (nothing to unpack); it needs FUSE 2 (`libfuse2`), or run it with `--appimage-extract-and-run`.
 - **macOS.** `bash packaging/build-unix.sh` on the Mac builds licmt and zli there, then `dist/Rawarch.app` with a
   single-file executable inside and an ad-hoc signature. If `packaging/Rawarch.icns` exists it is used as the icon.
   Built locally it has no quarantine attribute and opens normally; if a `.app` is downloaded from the internet,

@@ -18,11 +18,15 @@ FORMAT = "rawarch"
 FORMAT_VERSION = 4            # versione massima letta; i formati 1-3 restano leggibili
 RAW_FORMAT_VERSION = 4        # scritta per i RAW: rawarch 1.2.x rifiuta il formato 4 invece di leggerlo male
 TIFF_FORMAT_VERSION = 3       # scritta per i TIFF: rawarch 1.1.x li rifiuta invece di leggerli male
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5, "q100": 1.0}
 MIN_STEP = 1  # passo minimo di quantizzazione in DN (anscombe_c1, lossy.min_step)
 CODECS = ("openzl", "licmt")  # il primo e' il predefinito
+# archivio con le impostazioni nel nome, quando NOME.rawa esiste gia' con altre impostazioni: NOME_ozl_q050.rawa
+CODEC_TAGS = {"openzl": "ozl", "licmt": "licmt"}
+MODE_TAGS = {"lossless": "ll", "q025": "q025", "q050": "q050", "q100": "q100"}
+VARIANT_SUFFIX = re.compile(r"(ozl|licmt)_(ll|q\d{3})(_nodither)?")
 CFA_SIZES = (2, 6)            # Bayer 2x2, Fujifilm X-Trans 6x6
 # fasce di livello sopra il nero (DN) per il rapporto dell'errore aggiunto, con i confini tra una fascia e l'altra
 ERROR_BANDS = ("<=0", "1-9", "10-99", "100-999", "1000+")
@@ -1281,9 +1285,11 @@ def write_zip(tmp, manifest, meta, blobs, extra, comp):
             zip_put(z, "LEGGIMI_rawarch.md", src=src)
 
 
-def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True):
+def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True,
+                name=None):
+    """name: nome dell'archivio in outdir (predefinito: nome dell'originale con estensione .rawa)."""
     if is_tiff_source(path):
-        return archive_tiff(path, outdir, mode, jobs, verify, codec, thumb, report)
+        return archive_tiff(path, outdir, mode, jobs, verify, codec, thumb, report, name=name)
     import rawpy
     t0 = datetime.datetime.now()
     st = os.stat(path)
@@ -1333,7 +1339,7 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
         "created": archive_created(st),
     }
     os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
+    out = os.path.join(outdir, name or os.path.splitext(os.path.basename(path))[0] + ".rawa")
     tmp = out + ".partial"
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -1379,8 +1385,8 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
             if verify:
                 stage(report, "verify")
                 verify_one(tmp, jobs, quiet=True)
-            os.replace(tmp, out)
-    except Cancelled:
+            publish(tmp, out)
+    except BaseException:                                    # annullato o fallito: niente .partial
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
@@ -1393,7 +1399,8 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     return out, st.st_size, os.path.getsize(out), dt, manifest.get("lossy", {}).get("added_error_sigma")
 
 
-def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True):
+def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=False, report=_noreport, dither=True,
+                 name=None):
     """Archivio di formato 3 di un TIFF: sempre lossless, sempre OpenZL (una richiesta diversa viene registrata come
     fallback, o segnalata per il codec)."""
     import tifffile
@@ -1428,7 +1435,7 @@ def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=F
         manifest["fallback"] = {"requested_mode": mode, "reason": reason}
         report("warning", message=f"{reason}: archiviato in lossless invece di {mode}")
     os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".rawa")
+    out = os.path.join(outdir, name or os.path.splitext(os.path.basename(path))[0] + ".rawa")
     tmp = out + ".partial"
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -1439,8 +1446,8 @@ def archive_tiff(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=F
         if verify:
             stage(report, "verify")
             verify_one(tmp, jobs, quiet=True)
-        os.replace(tmp, out)
-    except Cancelled:
+        publish(tmp, out)
+    except BaseException:                                    # annullato o fallito: niente .partial
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
@@ -1592,19 +1599,41 @@ def write_dng(path_noext, man, meta, blobs, raw, report=_noreport):
     w.convert(img, filename=path_noext)
 
 
-def restored_name(man):
-    """RAW: nome dell'originale con estensione .dng; TIFF: il nome dell'originale."""
-    if man.get("source") == "tiff":
-        return man["original"]["name"]
-    return os.path.splitext(man["original"]["name"])[0] + ".dng"
+def restored_name(man, archive=None):
+    """RAW: nome dell'originale con estensione .dng; TIFF: il nome dell'originale. Un archivio con le impostazioni nel
+    nome (NOME_ozl_q050.rawa, vedi archive_variant_name) da' NOME_ozl_q050.dng: accanto a NOME.rawa non si scontrano."""
+    name = man["original"]["name"] if man.get("source") == "tiff" else os.path.splitext(man["original"]["name"])[0] + ".dng"
+    if archive:
+        stem, ext = os.path.splitext(name)
+        a = os.path.splitext(os.path.basename(archive))[0]
+        if a.startswith(stem + "_") and VARIANT_SUFFIX.fullmatch(a[len(stem) + 1:]):
+            name = a + ext
+    return name
 
 
-def restore_one(path, outdir, jobs, report=_noreport):
+def restore_target(od, name):
+    """File di uscita del ripristino: od/name, oppure od/restored_name se name esiste gia' (per esempio l'originale,
+    ripristinando nella cartella degli originali): un file esistente non viene mai sostituito."""
+    out = os.path.join(od, name)
+    return os.path.join(od, "restored_" + name) if os.path.exists(out) else out
+
+
+def is_original(path, man):
+    """path e' l'originale archiviato (stessa dimensione e SHA-256 del manifesto), non un ripristino precedente."""
+    try:
+        o = man["original"]
+        return o["size"] == os.path.getsize(path) and o["sha256"] == sha256_file(path)
+    except Exception:
+        return False
+
+
+def restore_one(path, outdir, jobs, report=_noreport, name=None):
+    """name: nome del file ripristinato in outdir (predefinito: restored_name)."""
     stage(report, "decode")
     man, meta, blobs, raw = decode_archive(path, jobs)
     stage(report, "write")
     os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, restored_name(man))
+    out = os.path.join(outdir, name or restored_name(man, path))
     stem, ext = os.path.splitext(out)
     tmp = stem + ".partial" + ext                            # nome definitivo solo a file completo
     try:
@@ -1612,7 +1641,7 @@ def restore_one(path, outdir, jobs, report=_noreport):
             write_tiff(tmp, raw, man["image"]["photometric"], meta["__tiff_tags__"])
         else:
             write_dng(tmp[:-4], man, meta, blobs, raw, report)   # pidng aggiunge .dng
-        os.replace(tmp, out)
+        publish(tmp, out)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -1659,12 +1688,76 @@ def clashes(targets):
     return [v for v in seen.values() if len(v) > 1]
 
 
+def publish(tmp, out):
+    """Da' al file completo il nome definitivo, senza mai sostituire un file esistente (l'originale, un altro archivio)."""
+    if os.path.exists(out):
+        raise FileExistsError(f"{out} esiste gia': non sovrascritto")
+    os.replace(tmp, out)
+
+
 def same_original(rawa, src):
     try:
         o = read_manifest(rawa)["original"]
         return o["size"] == os.path.getsize(src) and o["sha256"] == sha256_file(src)
     except Exception:
         return False
+
+
+def requested_settings(src, mode, codec, dither):
+    """Impostazioni di compressione che avrebbe l'archivio di src: versione del formato, codec, modalita' richiesta,
+    dithering. I TIFF hanno sempre le stesse (formato 3, openzl, lossless), qualunque cosa si chieda."""
+    if is_tiff_source(src):
+        return {"format_version": TIFF_FORMAT_VERSION, "codec": "openzl", "mode": "lossless", "dither": False}
+    return {"format_version": RAW_FORMAT_VERSION, "codec": codec, "mode": mode,
+            "dither": bool(dither) and mode != "lossless"}
+
+
+def archive_settings(man):
+    """Le stesse impostazioni lette dal manifesto di un archivio esistente. Un lossy ripiegato sul lossless conta con la
+    modalita' richiesta (stesso comando, stesso risultato); il dithering richiesto non vi e' registrato e non conta."""
+    if man.get("source") == "tiff":
+        return {"format_version": man.get("format_version"), "codec": "openzl", "mode": "lossless", "dither": False}
+    mode = (man.get("fallback") or {}).get("requested_mode", man.get("mode"))
+    lossy = man.get("lossy")
+    dither = bool(lossy.get("dither")) if lossy else None
+    return {"format_version": man.get("format_version"), "codec": (man.get("payload") or {}).get("codec"),
+            "mode": mode, "dither": dither}
+
+
+def same_settings(have, want):
+    return all(have[k] == want[k] for k in ("format_version", "codec", "mode")) and \
+        (have["dither"] is None or have["dither"] == want["dither"])
+
+
+def archive_variant_name(src, settings):
+    """NOME_<ozl|licmt>_<ll|q025|q050|q100>[_nodither].rawa: l'archivio con altre impostazioni di un file gia' archiviato."""
+    s = settings
+    tag = f"{CODEC_TAGS[s['codec']]}_{MODE_TAGS[s['mode']]}" + ("_nodither" if s["mode"] != "lossless" and not s["dither"] else "")
+    return f"{os.path.splitext(os.path.basename(src))[0]}_{tag}.rawa"
+
+
+def archive_target(src, od, settings):
+    """Dove archiviare src. ("write", percorso) su un file che non esiste; ("skip", percorso) se un archivio dello stesso
+    originale con le stesse impostazioni esiste gia'; ("error", messaggio) altrimenti. Prova NOME.rawa, poi il nome con
+    le impostazioni (archive_variant_name). Un archivio esistente non viene mai sostituito."""
+    names = (os.path.splitext(os.path.basename(src))[0] + ".rawa", archive_variant_name(src, settings))
+    digest = None
+    for name in names:
+        p = os.path.join(od, name)
+        if not os.path.exists(p):
+            return "write", p
+        try:
+            man = read_manifest(p)
+        except Exception:
+            continue                                         # non e' un archivio leggibile: resta com'e'
+        o = man.get("original") or {}
+        if o.get("size") != os.path.getsize(src):
+            continue
+        digest = digest or sha256_file(src)
+        if o.get("sha256") == digest and same_settings(archive_settings(man), settings):
+            return "skip", p
+    return "error", (f"{' e '.join(os.path.join(od, n) for n in names)} esistono gia' (altro file o altre impostazioni): "
+                     "non sovrascritti")
 
 
 class Reporter:
@@ -1731,22 +1824,28 @@ def cmd_archive(args, rep):
         if _STOP.is_set():
             rep.event("stopped", remaining=len(plan) - i)
             break
-        if args.skip_existing and os.path.exists(out):
-            if same_original(out, f):
-                skipped += 1
-                rep.event("skip", i=i, path=f, out=out, bytes=size)
-                rep.text(f"SALTATO  {f}: archivio gia' presente")
-            else:
-                fails += 1
-                msg = f"{out} esiste gia' ma contiene un altro file"
-                rep.event("error", i=i, path=f, message=msg)
-                rep.text(f"ERRORE  {f}: {msg}", err=True)
+        dither = not getattr(args, "no_dither", False)
+        try:
+            action, target = archive_target(f, od, requested_settings(f, args.mode, args.codec, dither))
+        except Exception as e:
+            action, target = "error", str(e)
+        if action == "skip":                                 # stesso originale, stesse impostazioni: gia' fatto
+            skipped += 1
+            rep.event("skip", i=i, path=f, out=target, bytes=size)
+            rep.text(f"SALTATO  {f}: {target} gia' presente con le stesse impostazioni")
+            continue
+        if action == "error":
+            fails += 1
+            rep.event("error", i=i, path=f, message=target)
+            rep.text(f"ERRORE  {f}: {target}", err=True)
             continue
         rep.event("file", i=i, path=f, bytes=size)
         report = rep.for_file(i)
+        if os.path.basename(target) != os.path.basename(out):
+            report("warning", message=f"{out} esiste gia' con altre impostazioni: archiviato come {target}")
         try:
             out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify, args.codec, args.thumbs,
-                                               report, dither=not getattr(args, "no_dither", False))
+                                               report, dither=dither, name=os.path.basename(target))
         except Cancelled:
             rep.event("cancelled", i=i, path=f)
             rep.text("Interrotto: il file in corso non e' stato archiviato.", err=True)
@@ -1784,32 +1883,41 @@ def cmd_restore(args, rep):
     plan = []
     for f in expand(args.inputs, {".rawa"}, not args.no_recursive, args.out):
         try:
-            name = restored_name(read_manifest(f))
+            man = read_manifest(f)
+            name = restored_name(man, f)
         except Exception:
-            name = os.path.splitext(os.path.basename(f))[0] + ".dng"   # l'errore emergera' alla decodifica
+            man, name = None, os.path.splitext(os.path.basename(f))[0] + ".dng"   # l'errore emergera' alla decodifica
         od = out_dir_for(f, args.inputs, args.out, args.keep_tree)
-        plan.append((f, od, os.path.join(od, name)))
-    clash = clashes([(f, out) for f, _, out in plan])
+        plan.append((f, od, os.path.join(od, name), man))
+    clash = clashes([(f, out) for f, _, out, _ in plan])
     if clash:
         rep.fatal("stesso file di destinazione per " + "; ".join(", ".join(g) for g in clash)
                   + ". Usa --keep-tree: nessun file elaborato.")
         return 2
-    sizes = [os.path.getsize(f) for f, _, _ in plan]
+    sizes = [os.path.getsize(f) for f, _, _, _ in plan]
     rep.event("start", cmd="restore", total=len(plan), bytes=sum(sizes))
     ok = fails = skipped = 0
-    for i, ((f, od, out), size) in enumerate(zip(plan, sizes)):
+    for i, ((f, od, out, man), size) in enumerate(zip(plan, sizes)):
         if _STOP.is_set():
             rep.event("stopped", remaining=len(plan) - i)
             break
-        if args.skip_existing and os.path.exists(out):
-            skipped += 1
-            rep.event("skip", i=i, path=f, out=out, bytes=size)
-            rep.text(f"SALTATO  {f}: {out} gia' presente")
-            continue
+        target = restore_target(od, os.path.basename(out))
+        if args.skip_existing and (target != out or os.path.exists(target)):
+            # out esiste: e' un ripristino precedente, a meno che sia l'originale stesso (ripristino nella cartella
+            # degli originali), che va ripristinato come restored_NOME se questo non c'e' ancora
+            if os.path.exists(target) or not is_original(out, man):
+                skipped += 1
+                done = target if os.path.exists(target) else out
+                rep.event("skip", i=i, path=f, out=done, bytes=size)
+                rep.text(f"SALTATO  {f}: {done} gia' presente")
+                continue
         rep.event("file", i=i, path=f, bytes=size)
+        report = rep.for_file(i)
+        if target != out:
+            report("warning", message=f"{out} esiste gia': ripristinato come {os.path.basename(target)}")
         t0 = datetime.datetime.now()
         try:
-            out, man = restore_one(f, od, args.jobs, rep.for_file(i))
+            out, man = restore_one(f, od, args.jobs, report, name=os.path.basename(target))
         except Cancelled:
             rep.event("cancelled", i=i, path=f)
             rep.text("Interrotto.", err=True)
@@ -1878,7 +1986,8 @@ def main():
     i = sub.add_parser("info"); i.add_argument("archive")
     for p in (a, r):
         p.add_argument("--keep-tree", action="store_true", help="replica la struttura delle sottocartelle")
-        p.add_argument("--skip-existing", action="store_true", help="salta i file gia' elaborati (per riprendere un lavoro)")
+        p.add_argument("--skip-existing", action="store_true", help="restore: salta i file gia' ripristinati (per riprendere un lavoro). archive: "
+                       "gia' predefinito, un archivio dello stesso file con le stesse impostazioni non viene rifatto")
     for p in (a, r, v):
         p.add_argument("--no-recursive", action="store_true", help="non entrare nelle sottocartelle")
         p.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
