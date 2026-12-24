@@ -272,6 +272,24 @@ Il guadagno dipende molto da fotocamera e ISO:
 - **Canon**: comprime già vicino al limite teorico, quindi in lossless il guadagno viene quasi solo dalle anteprime rimosse.
 - **ISO alti**: il rumore fotonico domina e il lossless guadagna poco. Le modalità `q` restano efficaci, perché lavorano proprio sul rumore.
 
+### Benchmark 1.3.1
+
+Il report completo è in [`docs/bench/report.md`](docs/bench/report.md). Copre 6 file (Canon CR3, Fujifilm RAF X-Trans, Sony ARW, DJI DNG e due Nikon D750 NEF) su un Intel Core Ultra 7 355 a 8 thread. Per ogni file ci sono riduzione, tempi di archiviazione, codifica e decodifica, errore aggiunto per fascia di luminosità e mappe del rumore aggiunto. C'è anche il confronto a colori tra originale e ripristinato al 100%, su un ritaglio con dettaglio e uno in ombra. I dati grezzi sono in `results.json` e `results.csv`.
+
+| codec | modalità | riduzione totale | errore aggiunto |
+|---|---|---:|---:|
+| openzl | lossless | 11,5% | 0 |
+| openzl | q025 | 42,3% | ~0,07–0,08σ |
+| openzl | q050 | 51,7% | ~0,14–0,15σ |
+| openzl | q100 | 61,1% | ~0,29σ |
+| licmt | q100 | 71,6% | ~0,29σ |
+
+![riduzione per file](docs/bench/img/reduction.png)
+
+![originale e ripristinato, Nikon D750 ISO 1600](docs/bench/img/compare_DSC1.png)
+
+Per rifare le misure sui tuoi file usa `tools/rawarch_bench.py CARTELLA -o OUT`, che richiede matplotlib. Con `--images-only` genera solo mappe e confronti, senza archiviare. Le opzioni sono descritte con `--help`.
+
 ## Formati supportati e limiti
 
 ### RAW
