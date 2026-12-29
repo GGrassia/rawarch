@@ -1,0 +1,128 @@
+name: Update Homebrew tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish in the tap (e.g. v1.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update-tap:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      TAP_REPO: GGrassia/homebrew-tap
+      CASK_PATH: Casks/rawarch.rb
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Check tap token
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_PUSH_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Missing repository secret TAP_PUSH_TOKEN: create a fine-grained PAT with Contents read/write on GGrassia/homebrew-tap and add it as an Actions secret named TAP_PUSH_TOKEN."
+            exit 1
+          fi
+
+      - name: Checkout rawarch at the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Validate tag, VERSION, pyproject and resolve commit
+        id: release
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag '$tag': expected vX.Y.Z"
+            exit 1
+          fi
+          version="${tag#v}"
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          if [ "$file_version" != "$version" ]; then
+            echo "::error::VERSION is '$file_version' but the tag is '$tag'"
+            exit 1
+          fi
+          py_version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n 1)"
+          if [ "$py_version" != "$version" ]; then
+            echo "::error::pyproject.toml version is '$py_version' but the tag is '$tag'"
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the release commit"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Updating $TAP_REPO $CASK_PATH to $version ($sha)"
+
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TAP_REPO }}
+          token: ${{ secrets.TAP_PUSH_TOKEN }}
+          ref: main
+          path: tap
+
+      - name: Update cask version and revision
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" "$SHA" "$CASK_PATH" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version, sha, cask = sys.argv[1:4]
+          path = pathlib.Path("tap") / cask
+          text = path.read_text(encoding="utf-8")
+          text, n_version = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
+          text, n_revision = re.subn(r'(?m)^(\s*revision:\s*)"[^"]*"', rf'\1"{sha}"', text, count=1)
+          if n_version != 1 or n_revision != 1:
+              sys.exit(f"Unexpected cask format in {path}: version matches {n_version}, revision matches {n_revision}")
+          path.write_text(text, encoding="utf-8")
+          PY
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "tap/$CASK_PATH"
+          fi
+          git -C tap diff -- "$CASK_PATH"
+
+      - name: Commit and push tap update
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- "$CASK_PATH"; then
+            echo "::notice::Tap cask is already at version $VERSION; nothing to push."
+            exit 0
+          fi
+          git add "$CASK_PATH"
+          git commit -m "rawarch: update cask to $VERSION"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push failed (attempt $attempt), rebasing on origin/main and retrying..."
+            git pull --rebase origin main
+          done
+          echo "::error::Could not push the tap update after 3 attempts"
+          exit 1
