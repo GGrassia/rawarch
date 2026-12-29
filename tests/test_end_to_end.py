@@ -907,7 +907,7 @@ def test_in_place(td, src, codec):
             f.write(b)
     with open(os.path.join(d, "day2", "sidecar.xmp"), "wb") as f:
         f.write(b"<xmp/>")
-    snap = lambda root: {os.path.relpath(os.path.join(r, n), root): sha(os.path.join(r, n))
+    snap = lambda root: {os.path.relpath(os.path.join(r, n), root).replace(os.sep, "/"): sha(os.path.join(r, n))
                          for r, _, fs in os.walk(root) for n in fs}
     before = snap(d)
     args = ["archive", d, "-o", d, "--codec", codec, "--mode", "q050", "--keep-tree", "--skip-existing"]
