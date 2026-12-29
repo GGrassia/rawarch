@@ -16,7 +16,8 @@ Builds small synthetic DNGs with realistic sensor noise, then:
   - X-Trans (6x6) DNG: lossless round trip, noise model, lossy limits, restored CFA pattern; CFA check;
   - thumbnail sidecar (.rawa.jpg) with date and archive reference;
   - CLI: --progress json, --skip-existing, --no-recursive, name clashes, --delete-originals, cancel;
-  - output folder = input folder: no original or archive is ever replaced (restored_NAME, NAME_<codec>_<mode>.rawa);
+  - output folder = input folder (in place): no original or archive is ever replaced (restore conflicts use
+    NAME_d, NAME_d2, ..., NAME_<codec>_<mode>.rawa); non-RAW files are left untouched;
   - TIFF sources (format 3, OpenZL only): 8/16/32/64-bit integer and float, grey and RGB, compressed, tiled,
     planar, big-endian, BigTIFF: identical pixels and tags after restore; EXIF/GPS/Interoperability IFDs, ICC and XMP
     copied byte for byte (little- and big-endian); refusals (alpha, pages, CMYK, palette, Photoshop layers); lossy
@@ -425,27 +426,84 @@ def test_cfa_rejected(td):
     check("CFA check: Bayer and X-Trans accepted; 3x3, RGBE, monochrome, none refused", ok)
 
 
+def test_noise_fit_clipping():
+    """The noise fitter ignores blocks with saturated pixels, including a CFA phase that clips below white_level
+    (like Nikon D90 green at 3840 with white_level 4095): g stays positive and close to the true gain."""
+    rng = np.random.default_rng(31)
+    h, w = 768, 1024
+    pattern, desc, black, white = BAYER, list(b"RGBG"), [0, 0, 0, 0], 4095
+    n = len(pattern)
+    yy, xx = np.mgrid[0:h, 0:w]
+    scene = np.empty((h, w), dtype=np.float64)
+    for k in range(11):                                     # flat bands from 50 to 1050 DN plus a bright clipped band
+        y0, y1 = k * 56, (k + 1) * 56
+        scene[y0:y1] = 50 + k * 100
+    scene[11 * 56:] = 3200
+    cfa = np.array([0.55, 1.0, 0.7])[np.array(pattern)[yy % n, xx % n]]
+    sig = scene * cfa
+    bl = np.array(black)[np.array(pattern)[yy % n, xx % n]]
+    raw = np.clip(np.round(sig + rng.normal(0, 1, sig.shape) * np.sqrt(0.5 * sig + 81) + bl), 0, white)
+    raw = raw.astype(np.uint16)
+    for i in range(n):                                      # the two green phases clip at 1200, below white_level 4095
+        for j in range(n):
+            if pattern[i][j] == 1:
+                raw[i::n, j::n] = np.minimum(raw[i::n, j::n], 1200)
+    g, r, diag = rawarch.fit_noise(raw, pattern, desc, black, white)
+    ok = 0.30 < g < 0.75 and r > 0 and diag.get("blocchi_saturi_esclusi", 0) > 0
+    ok &= [0, 1, 1200] in diag.get("soglie_saturazione", []) and [1, 0, 1200] in diag.get("soglie_saturazione", [])
+    check("noise fit ignores saturated phases clipping below white_level", ok,
+          f"g {g:.3f} r {r:.1f}, excluded {diag.get('blocchi_saturi_esclusi')}")
+
+
 def test_fallback(td, src, codec):
-    """A lossy archive outside the limits, or whose noise cannot be measured, is written lossless and says so."""
+    """Cascading fallback: q100 -> q050 -> q025 -> lossless, and lossless when the noise cannot be measured."""
     import rawpy
-    for why, path, limits in (("error over the limit", src, {"q025": 0.11, "q050": 0.01}),
-                              ("noise fit impossible", synthetic_dng(os.path.join(td, "FLAT"), 128, 192, level=2000)[0],
-                               rawarch.LOSSY_LIMITS)):
+    with rawpy.imread(src) as rp:
+        orig = rp.raw_image.copy()
+
+    def run(path, mode, limits, tag):
         saved, rawarch.LOSSY_LIMITS = rawarch.LOSSY_LIMITS, limits
         warnings = []
         try:
-            out, si, so, dt, err = rawarch.archive_one(path, os.path.join(td, "fallback"), "q050", 2, True, codec,
+            out, si, so, dt, err = rawarch.archive_one(path, os.path.join(td, "fb-" + tag), mode, 2, True, codec,
                                                        report=lambda ev, **kw: ev == "warning" and warnings.append(kw))
         finally:
             rawarch.LOSSY_LIMITS = saved
-        man = rawarch.read_manifest(out)
-        _, _, _, back = rawarch.decode_archive(out, 2)
-        with rawpy.imread(path) as rp:
-            orig = rp.raw_image.copy()
-        ok = (man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q050" and "lossy" not in man
-              and "required_features" not in man and err is None and len(warnings) == 1
-              and "lossless" in warnings[0]["message"] and np.array_equal(back, orig))
-        check(f"fallback to lossless: {why}", ok, man.get("fallback", {}).get("reason", ""))
+        return out, rawarch.read_manifest(out), warnings, err
+
+    out, man, warnings, err = run(src, "q100", {"q025": 0.11, "q050": 0.20, "q100": 0.01}, "q100-q050")
+    ok = (man["mode"] == "q050" and man["fallback"]["requested_mode"] == "q100"
+          and [x["mode"] for x in man["fallback"]["rejected"]] == ["q100"]
+          and len(warnings) == 1 and "q050" in warnings[0]["message"] and "q100" in warnings[0]["message"]
+          and "lossy" in man and man["lossy"]["added_error_sigma"] <= 0.20
+          and rawarch.archive_settings(man)["mode"] == "q100" and err is not None)
+    check("fallback cascade: q100 -> q050", ok, man.get("fallback", {}).get("reason", ""))
+
+    out, man, warnings, err = run(src, "q050", {"q025": 0.11, "q050": 0.01, "q100": 0.32}, "q050-q025")
+    ok = (man["mode"] == "q025" and man["fallback"]["requested_mode"] == "q050"
+          and [x["mode"] for x in man["fallback"]["rejected"]] == ["q050"]
+          and len(warnings) == 1 and "q025" in warnings[0]["message"] and man["lossy"]["added_error_sigma"] <= 0.11)
+    check("fallback cascade: q050 -> q025", ok, man.get("fallback", {}).get("reason", ""))
+
+    out, man, warnings, err = run(src, "q100", {"q025": 0.0001, "q050": 0.0001, "q100": 0.0001}, "all")
+    _, _, _, back = rawarch.decode_archive(out, 2)
+    ok = (man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q100" and "lossy" not in man
+          and "required_features" not in man and err is None and len(warnings) == 1
+          and [x["mode"] for x in man["fallback"]["rejected"]] == ["q100", "q050", "q025"]
+          and "lossless" in warnings[0]["message"] and np.array_equal(back, orig))
+    check("fallback cascade: q100 -> q050 -> q025 -> lossless", ok, man.get("fallback", {}).get("reason", ""))
+
+    flat = synthetic_dng(os.path.join(td, "FLAT"), 128, 192, level=2000)[0]
+    out, man, warnings, err = run(flat, "q050", rawarch.LOSSY_LIMITS, "nofit")
+    with rawpy.imread(flat) as rp:
+        orig_flat = rp.raw_image.copy()
+    _, _, _, back = rawarch.decode_archive(out, 2)
+    ok = (man["mode"] == "lossless" and man["fallback"]["requested_mode"] == "q050" and "lossy" not in man
+          and "required_features" not in man and err is None and len(warnings) == 1
+          and "stima del rumore non riuscita" in man["fallback"]["reason"]
+          and "rejected" not in man["fallback"] and "lossless" in warnings[0]["message"]
+          and np.array_equal(back, orig_flat))
+    check("fallback to lossless: noise fit impossible", ok, man.get("fallback", {}).get("reason", ""))
 
 
 def test_thumbnail(td, src, codec):
@@ -466,6 +524,21 @@ def test_thumbnail(td, src, codec):
         ok &= abs(os.path.getmtime(jpg) - os.path.getmtime(src)) < 2
         detail = f"{im.size[0]}x{im.size[1]}, DateTimeOriginal {dto}"
     check("thumbnail sidecar", ok, detail)
+
+
+def test_openzl_parallel(td, src):
+    """OpenZL: -j is the number of files compressed at the same time (zli is single-thread per file)."""
+    d = os.path.join(td, "par"); os.makedirs(d)
+    for n in ("P1", "P2", "P3", "P4"):
+        shutil.copy2(src, os.path.join(d, n + ".dng"))
+    code, ev, err = cli("archive", d, "-o", os.path.join(td, "par_arc"), "--codec", "openzl",
+                        "--mode", "q050", "-j", "4")
+    done = [e for e in ev if e["event"] == "done"]
+    ok = (code == 0 and len(done) == 4 and len({e["path"] for e in done}) == 4
+          and all(os.path.exists(e["out"]) for e in done)
+          and len([e for e in ev if e["event"] == "file"]) == 4
+          and ev[0]["event"] == "start" and ev[-1]["event"] == "summary")
+    check("cli openzl parallel files (-j 4)", ok, err.strip()[-300:] if not ok else "")
 
 
 def test_cli(td, src, codec):
@@ -509,23 +582,19 @@ def test_cli(td, src, codec):
     code, ev, _ = cli("verify", arc)
     check("cli verify", code == 0 and [e["event"] for e in ev].count("done") == 2)
 
-    # --delete-originals: in-process, with the Recycle Bin replaced by a list
-    trashed = []
-    real = rawarch.send_to_trash
-    rawarch.send_to_trash = trashed.append
-    try:
-        victim = os.path.join(base, "victim"); os.makedirs(victim)
-        shutil.copy2(src, os.path.join(victim, "V.dng"))
-        args = rawarch.argparse.Namespace(inputs=[victim], out=os.path.join(base, "varc"), mode="lossless", codec=codec,
-                                          no_verify=False, thumbs=False, delete_originals=True, keep_tree=False,
-                                          skip_existing=False, no_recursive=False, jobs=2)
-        code = rawarch.cmd_archive(args, rawarch.Reporter(False))
-    finally:
-        rawarch.send_to_trash = real
-    check("--delete-originals trashes only after a verified archive",
-          code == 0 and trashed == [os.path.join(victim, "V.dng")] and os.path.exists(os.path.join(base, "varc", "V.rawa")))
+    # --delete-originals: permanent delete only after a verified archive
+    victim = os.path.join(base, "victim"); os.makedirs(victim)
+    vfile = os.path.join(victim, "V.dng")
+    shutil.copy2(src, vfile)
+    args = rawarch.argparse.Namespace(inputs=[victim], out=os.path.join(base, "varc"), mode="lossless", codec=codec,
+                                      no_verify=False, thumbs=False, delete_originals=True, keep_tree=False,
+                                      skip_existing=False, no_recursive=False, jobs=2)
+    code = rawarch.cmd_archive(args, rawarch.Reporter(False))
+    check("--delete-originals permanently deletes only after a verified archive",
+          code == 0 and not os.path.exists(vfile) and os.path.exists(os.path.join(base, "varc", "V.rawa")))
+    shutil.copy2(src, vfile)
     p = subprocess.run(CLI + ["archive", victim, "-o", base, "--delete-originals", "--no-verify"], capture_output=True, text=True)
-    check("--delete-originals refused with --no-verify", p.returncode == 2 and os.path.exists(os.path.join(victim, "V.dng")))
+    check("--delete-originals refused with --no-verify", p.returncode == 2 and os.path.exists(vfile))
 
 
 def test_cancel(td, src):
@@ -765,7 +834,7 @@ def sha(path):
 def test_same_folder(td, src, codec):
     """Output folder = input folder. archive: same original and same settings (format version included) is skipped,
     other settings go to NAME_<codec>_<mode>.rawa and no archive is replaced. restore: an existing file (the original)
-    is never replaced, the DNG/TIFF is written as restored_NAME."""
+    is never replaced, the DNG/TIFF is written as NAME_d, then NAME_d2, ..."""
     import tifffile
     d = os.path.join(td, "same"); os.makedirs(d)
     shutil.copy2(src, os.path.join(d, "shot.dng"))
@@ -809,19 +878,79 @@ def test_same_folder(td, src, codec):
     code, r, err = run("restore", d, "-o", d)
     after = snap()
     ok = code == 0 and all(after[n] == orig[n] for n in orig)
-    ok &= {"restored_shot.dng", "restored_scan.tif", f"shot_{c}_q050.dng", f"shot_{c}_q050_nodither.dng"} <= set(after)
-    ok &= np.array_equal(tifffile.imread(os.path.join(d, "restored_scan.tif")), tifffile.imread(os.path.join(d, "scan.tif")))
-    check("same folder: restore never replaces the originals (restored_NAME)", ok, err.strip()[-300:])
+    ok &= {"shot_d.dng", "scan_d.tif", f"shot_{c}_q050.dng", f"shot_{c}_q050_nodither.dng"} <= set(after)
+    ok &= np.array_equal(tifffile.imread(os.path.join(d, "scan_d.tif")), tifffile.imread(os.path.join(d, "scan.tif")))
+    check("same folder: restore never replaces the originals (conflict -> _d)", ok, err.strip()[-300:])
 
     code, r, _ = run("restore", d, "-o", d, "--skip-existing")
     check("same folder: restore --skip-existing skips what is already restored",
           code == 0 and {e["event"] for e in r.values()} == {"skip"} and snap() == after)
-    code, r, _ = run("restore", d, "-o", d)               # NAME and restored_NAME both exist: an error, no overwrite
+    code, r, err = run("restore", d, "-o", d)             # NAME and NAME_d exist: next free NAME_d2, no overwrite
     now = snap()
-    check("same folder: restore again fails without replacing anything",
-          code == 1 and r["shot.rawa"]["event"] == "error" and r["scan.rawa"]["event"] == "error"
+    ok = (code == 0 and {"shot_d2.dng", "scan_d2.tif", f"shot_{c}_q050_d.dng",
+                         f"shot_{c}_q050_nodither_d.dng"} <= set(now)
           and all(now[n] == after[n] for n in after) and all(after[n] == archived[n] for n in archived)
           and not any(".partial" in n for n in now))
+    check("same folder: restore again uses _d2/_d and never replaces anything", ok, err.strip()[-300:])
+
+
+def test_in_place(td, src, codec):
+    """In-place on a local mixed folder: archives next to originals, non-RAW files untouched, subfolders kept,
+    restore conflicts use _d/_d2, --skip-existing recognises previous _d restores."""
+    d = os.path.join(td, "inplace", "shoot")
+    os.makedirs(os.path.join(d, "day2"))
+    shutil.copy2(src, os.path.join(d, "A.dng"))
+    shutil.copy2(src, os.path.join(d, "day2", "B.dng"))
+    extras = {"photo.jpg": b"\xff\xd8\xff\xe0fakejpg", "notes.txt": b"hello\n", ".DS_Store": b"\0\1\2"}
+    for n, b in extras.items():
+        with open(os.path.join(d, n), "wb") as f:
+            f.write(b)
+    with open(os.path.join(d, "day2", "sidecar.xmp"), "wb") as f:
+        f.write(b"<xmp/>")
+    snap = lambda root: {os.path.relpath(os.path.join(r, n), root): sha(os.path.join(r, n))
+                         for r, _, fs in os.walk(root) for n in fs}
+    before = snap(d)
+    args = ["archive", d, "-o", d, "--codec", codec, "--mode", "q050", "--keep-tree", "--skip-existing"]
+    code, ev, err = cli(*args)
+    done = [e["out"] for e in ev if e["event"] == "done"]
+    after_arch = snap(d)
+    ok = (code == 0 and {os.path.basename(p) for p in done} == {"A.rawa", "B.rawa"}
+          and os.path.exists(os.path.join(d, "A.rawa")) and os.path.exists(os.path.join(d, "day2", "B.rawa"))
+          and {k for k in after_arch if k not in before} == {"A.rawa", "day2/B.rawa"}
+          and all(after_arch[k] == v for k, v in before.items()))
+    check("in place: archives next to originals, subfolders kept, non-RAW untouched", ok, err.strip()[-300:])
+
+    code, ev, _ = cli(*args)
+    kinds = [e["event"] for e in ev]
+    check("in place: rerun with same settings skips both archives",
+          code == 0 and kinds.count("skip") == 2 and "file" not in kinds and snap(d) == after_arch)
+
+    code, ev, err = cli("restore", d, "-o", d, "--keep-tree", "--skip-existing")
+    after_res = snap(d)
+    ok = (code == 0 and {k for k in after_res if k not in after_arch} == {"A_d.dng", "day2/B_d.dng"}
+          and all(after_res[k] == v for k, v in after_arch.items()))
+    check("in place: restore writes DNG next to originals with _d suffix, originals untouched", ok, err.strip()[-300:])
+
+    code, ev, _ = cli("restore", d, "-o", d, "--keep-tree", "--skip-existing")
+    kinds = [e["event"] for e in ev]
+    check("in place: restore --skip-existing recognises previous _d restores",
+          code == 0 and kinds.count("skip") == 2 and snap(d) == after_res)
+
+    code, ev, err = cli("restore", d, "-o", d, "--keep-tree")
+    after2 = snap(d)
+    ok = (code == 0 and {k for k in after2 if k not in after_res} == {"A_d2.dng", "day2/B_d2.dng"}
+          and all(after2[k] == v for k, v in after_res.items()) and not any(".partial" in n for n in after2))
+    check("in place: second restore without skip uses _d2, nothing replaced", ok, err.strip()[-300:])
+
+    only = os.path.join(td, "inplace", "only_nonraw")
+    os.makedirs(only)
+    for n, b in extras.items():
+        with open(os.path.join(only, n), "wb") as f:
+            f.write(b)
+    before_only = snap(only)
+    code, ev, _ = cli("archive", only, "-o", only, "--codec", codec, "--keep-tree")
+    check("in place: a folder with only non-RAW files does nothing",
+          code == 0 and not [e for e in ev if e["event"] in ("file", "done", "error")] and snap(only) == before_only)
 
 
 def main():
@@ -835,11 +964,14 @@ def main():
         test_dither_kat()
         test_dither_bounds()
         test_dither_bias()
+        test_noise_fit_clipping()
         test_cfa_rejected(td)
         test_codecs(td, src, codecs)
         if codecs:
             test_dither_independence(td, src, codecs)
             test_dither_manifest_refusals(td, src, codecs[0])
+        if "openzl" in codecs:
+            test_openzl_parallel(td, src)
         test_dark_scene(td, codecs)
         test_xtrans(td, codecs)
         if codecs:
@@ -848,6 +980,8 @@ def main():
             test_cli(td, src, codecs[-1])
         if "openzl" in codecs:                              # the TIFF in the folder needs zli
             test_same_folder(td, src, codecs[-1])
+        if codecs:
+            test_in_place(td, src, codecs[0])
         if "openzl" in codecs:
             test_tiff(td)
             test_cli_mixed(td, src)

@@ -52,11 +52,16 @@ A `.rawa` file is a ZIP archive (entries stored, not deflated) containing:
   **format 4:** `dither` (object, see "Dithering"; missing or `null` = no dithering); `qmin`; `qsat`; format 1 only:
   offset `o`; `noise_fit` (diagnostics); `added_error_sigma` (RMS over the visible area, in σ); **format 2:**
   `error_by_band` (below).
-- `fallback` (format 2+, optional): present when a q mode was requested but the archive was written lossless
-  (`mode` is then `lossless` and there is no `lossy` block; `required_features` is absent too):
-  `{"requested_mode": "q025" | "q050" | "q100", "reason": text}`.
-  rawarch falls back when the noise model cannot be fitted, or when the worst band (≥ 0.5 % of the pixels) exceeds
-  0.11σ for q025, 0.20σ for q050 or 0.32σ for q100. Decoders can ignore it.
+- `fallback` (format 2+, optional): present when a q mode was requested but the archive was written with a
+  different mode (`mode` is then the actual one, a less lossy q mode or `lossless`):
+  `{"requested_mode": "q025" | "q050" | "q100", "reason": text, "rejected": [{"mode": ..., "reason": text}, ...]}`.
+  `reason` is the failure reason of the requested mode (or of the noise fit when no candidate could be tried);
+  `rejected` (present when at least one q candidate was tried and refused) lists every refused candidate in order.
+  When the archive is lossless there is no `lossy` block and `required_features` is absent. rawarch 1.4.0+ tries
+  the requested mode and then falls back to the next less lossy one (`q100` → `q050` → `q025` → `lossless`); a
+  candidate is refused when the noise model cannot be fitted or when its worst band (≥ 0.5 % of the pixels)
+  exceeds 0.11σ for q025, 0.20σ for q050 or 0.32σ for q100. Decoders can ignore `fallback`. Older manifests have
+  only `requested_mode` and `reason`, with `mode: lossless`; they decode as before.
 - `core_exif`, `software` (versions of rawarch, licmt + LICT bitstream or zli, LibRaw, rawpy, numpy), `created`.
   In format 4 `created` is the original file's mtime in UTC (`YYYY-MM-DDTHH:MM:SSZ`), not the archive creation time;
   with fixed ZIP timestamps and the recorded tool versions (`software`), the same original archived twice with the same

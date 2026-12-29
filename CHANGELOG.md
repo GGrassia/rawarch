@@ -5,6 +5,63 @@ Versions follow semantic versioning for the *tool*. The *archive format* has its
 archives of rawarch ≥ 1.2.0, 4 = RAW archives of rawarch ≥ 1.3.0). Readers must keep supporting every format version
 for which archives exist.
 
+## 1.4.0 — 2026-12-28
+Cascading fallback for the lossy modes and clipping-aware noise estimation. Archive format unchanged (RAW format 4,
+TIFF format 3): archives written by 1.4.0 decode as before in 1.3.x.
+
+### Fallback
+- When the requested q mode exceeds its error limit, rawarch now falls back to the next less lossy mode instead of
+  going straight to lossless: `q100` → `q050` → `q025` → `lossless` (`q050` → `q025` → `lossless`, `q025` →
+  `lossless`). The first mode within the limit is written, with a warning and the `OK` line ending in "in q050
+  invece di q100" (or the chosen mode); lossless only when no q mode passes.
+- The manifest keeps `mode` as the mode actually written and extends `fallback` with `rejected`, the ordered list of
+  refused candidates with their reasons; `reason` is still the failure of the requested mode (or the noise fit).
+  `fallback.requested_mode` remains what `archive_settings` uses to recognise the same request on re-runs.
+
+### Noise estimation
+- `fit_noise` now detects saturation per CFA phase as the minimum between the observed maximum of that phase and
+  the declared `white_level`, and excludes blocks containing saturated pixels before computing block variances.
+  This fixes negative `g` estimates on bright frames with clipped highlights whose channel clipping is below the
+  declared white level, e.g. Nikon D90 green phases clipping at 3840/3851 while `white_level` is 4095 (DSC_0005,
+  DSC_0044). Diagnostics record `blocchi_saturi_esclusi` and `soglie_saturazione` in `noise_fit`.
+- `_fit_levels` ignores non-positive/non-finite variance bins instead of giving them unbounded weight.
+- Note: on low-read-noise scenes in deep shadows (e.g. D90 DSC_0001), `q100` can still exceed the 0.32σ band limit
+  because rounding to integer DN is comparable to σ; the cascade now moves those files to `q050`, where the
+  `min_step = 1 DN` linear branch stores shadows exactly.
+
+### GUI
+- Viewer shows the requested mode when a fallback occurred; the log line reports the actual mode instead of always
+  saying "lossless".
+- New **Compress in place (output = source folder)** checkbox under Output folder: locks the output folder to the
+  source folder, so archives are written next to the originals (and restore writes next to the archives); works with
+  subfolders (`--keep-tree`); non-RAW/TIFF files are ignored and left untouched; unticking restores the previous
+  output folder. The state is remembered in the settings.
+- Size and time estimates updated from the benchmark files and the 405-file Nikon D90 folder (licmt/openzl ratios);
+  the estimate label now shows the expected percentage reduction inline, e.g. `(from 145.6 GB, -49%)`, and its
+  tooltip adds the caveat that camera, ISO and fallback affect the real size.
+
+### Delete originals
+- `--delete-originals` / GUI **Delete originals after compressing** now deletes originals permanently with
+  `os.remove` instead of moving them to the Trash/Recycle Bin (not available across SSD/HDD mounts or network
+  shares); the checkbox label is red, the confirmation explains the permanent deletion, and the original is still
+  removed only after its archive has been verified and published. The unused `send2trash` dependency was dropped.
+  `done` events and the log say `deleted` / "originale eliminato"; skipped or failed files are never deleted.
+
+### Parallelism
+- `-j` / **Parallel jobs** now applies to both codecs in `archive`: OpenZL (`zli` is single-thread per file) processes
+  `-j` files concurrently in threads, while licmt keeps using `-j` as internal threads per file. GUI label and RAM/time
+  estimates updated (OpenZL workers are memory-hungry on large sensors; fewer jobs on network bottlenecks);
+  OpenZL time estimate now scales with total input size (0.35-0.75 s/MB per core depending on mode) and effective
+  concurrency (saturates around 0.8x logical cores, so 16 logical/8 physical SMT cores do not give 16x). Progress
+  events now support multiple active files and cancel kills every running zli/licmt child. `restore`/`verify` with
+  OpenZL remain sequential. End-to-end test added for parallel OpenZL archiving.
+
+### Restore naming
+- On a name conflict `restore` now writes `NOME_d.EXT`, then `NOME_d2.EXT`, `NOME_d3.EXT`, ... instead of
+  `restored_NOME.EXT` (and no longer fails when both names exist); existing files are never replaced.
+  `--skip-existing` recognises an original with an existing `_d`/`_dN` restore and skips it. The CLI end-to-end tests
+  cover in-place archive/restore on local mixed folders (RAW/TIFF plus non-RAW files, subfolders, reruns).
+
 ## 1.3.1 — 2026-12-24
 Existing files are never overwritten, also when the output folder is the input folder. Archive format unchanged
 (RAW format 4, TIFF format 3): archives of 1.3.0 and 1.3.1 are interchangeable.

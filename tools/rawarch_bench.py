@@ -195,7 +195,7 @@ def restored_pixels(path, o, modes):
     bands, fallback reason or None)."""
     vt, vl, vh, vw = o["vis"]
     try:
-        g, r, _ = rawarch.fit_noise(o["raw"][vt:vt + vh, vl:vl + vw], o["pattern"], o["desc"], o["black"])
+        g, r, _ = rawarch.fit_noise(o["raw"][vt:vt + vh, vl:vl + vw], o["pattern"], o["desc"], o["black"], o["white"])
     except ValueError as e:
         for m in modes:
             yield m, o["raw"], None, None, None, f"noise fit failed ({e})"

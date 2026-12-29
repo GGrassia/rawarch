@@ -11,6 +11,7 @@ ripristino in TIFF.
 Vedi README.md per uso, limiti e avvertenze.
 """
 import argparse, base64, datetime, hashlib, io, json, logging, os, re, shutil, struct, subprocess, sys, tempfile, threading, zipfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy as np
 
@@ -18,9 +19,10 @@ FORMAT = "rawarch"
 FORMAT_VERSION = 4            # versione massima letta; i formati 1-3 restano leggibili
 RAW_FORMAT_VERSION = 4        # scritta per i RAW: rawarch 1.2.x rifiuta il formato 4 invece di leggerlo male
 TIFF_FORMAT_VERSION = 3       # scritta per i TIFF: rawarch 1.1.x li rifiuta invece di leggerli male
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 LICT_SUPPORTED = {1}
 MODES = {"lossless": None, "q025": 0.25, "q050": 0.5, "q100": 1.0}
+MODE_ORDER = ("q025", "q050", "q100")   # dal meno al piu' lossy; il fallback scende verso sinistra
 MIN_STEP = 1  # passo minimo di quantizzazione in DN (anscombe_c1, lossy.min_step)
 CODECS = ("openzl", "licmt")  # il primo e' il predefinito
 # archivio con le impostazioni nel nome, quando NOME.rawa esiste gia' con altre impostazioni: NOME_ozl_q050.rawa
@@ -62,7 +64,8 @@ class Cancelled(Exception):
 
 
 _CANCEL = threading.Event()
-_CHILD = None                 # processo esterno in corso, per poterlo interrompere
+_CHILDREN = set()             # processi esterni in corso (anche su piu' file in parallelo), per interromperli
+_CHILDREN_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- utilita'
@@ -123,17 +126,18 @@ def find_zli():
 
 def _run(cmd):
     """Esegue un processo esterno interrompibile (vedi _CANCEL); senza finestre di console su Windows."""
-    global _CHILD
     if _CANCEL.is_set():
         raise Cancelled()
     kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          encoding="utf-8", errors="replace", **kw)
-    _CHILD = p
+    with _CHILDREN_LOCK:
+        _CHILDREN.add(p)
     try:
         out, err = p.communicate()
     finally:
-        _CHILD = None
+        with _CHILDREN_LOCK:
+            _CHILDREN.discard(p)
     if _CANCEL.is_set():
         raise Cancelled()
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
@@ -349,9 +353,9 @@ def write_thumbnail(img, path, man, archive_name):
     mt = man["original"]["mtime"]; os.utime(path, (mt, mt))
 
 
-def send_to_trash(path):
-    from send2trash import send2trash
-    send2trash(os.path.abspath(path))
+def delete_original(path):
+    """Elimina definitivamente l'originale (niente Cestino: su molti dischi/reti non e' disponibile)."""
+    os.remove(path)
 
 
 def jsonable(v, limit=1 << 20):
@@ -637,9 +641,12 @@ def same_colour_pairs(pattern, desc):
     return pairs
 
 
-def fit_noise(vis, pattern, desc, black):
+def fit_noise(vis, pattern, desc, black, white=None):
     """Stima sigma^2 = g*S + r per un mosaico qualunque: differenze tra pixel vicini dello stesso colore
-    (var(diff)/2) in blocchi piatti, a fasce di livello, percentile basso. Elabora poche righe per volta (RAM)."""
+    (var(diff)/2) in blocchi piatti, a fasce di livello, percentile basso. Elabora poche righe per volta (RAM).
+    I blocchi con pixel saturi vengono esclusi: la saturazione reale di una fase CFA puo' essere sotto il
+    white_level dichiarato (es. il verde del Nikon D90 si blocca a 3840 con white_level 4095) e i pixel bloccati
+    hanno varianza zero, che altrimenti tira giu' la retta fino a far diventare g negativo."""
     n = len(pattern)
     pairs = same_colour_pairs(pattern, desc)
     if not pairs:
@@ -650,28 +657,44 @@ def fit_noise(vis, pattern, desc, black):
     Hb, Wb = ((h - 1) // n) // Bc, ((w - 1) // n - 1) // Bc  # blocchi interi con il vicino dentro l'immagine
     if Hb < 1 or Wb < 1:
         raise ValueError("immagine troppo piccola per stimare il rumore")
+    # soglia di saturazione per fase CFA: il minimo tra il massimo osservato in quella fase e il white_level
+    phases = {(i, j) for i, j, dy, dx in pairs} | {((i + dy) % n, (j + dx) % n) for i, j, dy, dx in pairs}
+    clip = {}
+    for i, j in phases:
+        top = int(vis[i::n, j::n].max()) if vis[i::n, j::n].size else 0
+        clip[i, j] = min(top, int(white)) if white is not None else top
     dvars, ms = [], []
+    excluded = 0
     step = max(1, 256 // (n * Bc))                           # righe di blocchi per passata
     for b0 in range(0, Hb, step):
         b1 = min(b0 + step, Hb)
         c0, c1, nc = b0 * Bc, b1 * Bc, Wb * Bc
-        D, L = [], []
+        D, L, C = [], [], []
         for i, j, dy, dx in pairs:
-            a = vis[i + n * c0:i + n * c1:n, n + j:n + j + n * nc:n].astype(np.float64)
-            b = vis[i + dy + n * c0:i + dy + n * c1:n, n + j + dx:n + j + dx + n * nc:n].astype(np.float64)
+            ra = vis[i + n * c0:i + n * c1:n, n + j:n + j + n * nc:n]
+            rb = vis[i + dy + n * c0:i + dy + n * c1:n, n + j + dx:n + j + dx + n * nc:n]
+            a, b = ra.astype(np.float64), rb.astype(np.float64)
             D.append(a - b)
             L.append((a + b) / 2 - (black[pattern[i][j]] + black[pattern[(i + dy) % n][(j + dx) % n]]) / 2)
+            C.append(((ra >= clip[i, j]) | (rb >= clip[(i + dy) % n, (j + dx) % n])).astype(np.uint8))
         blk = lambda x: np.stack(x).reshape(P, b1 - b0, Bc, Wb, Bc).transpose(1, 3, 0, 2, 4).reshape(-1, P, Bc * Bc)
         # varianza dentro ogni tipo di coppia, poi media: un gradiente sposta la media delle differenze in modo diverso
         # per ogni direzione (dx = +1, 0, -1) e mescolarle gonfierebbe la varianza. Senza distorsione per gruppo, poi
         # *(N-1)/N come la varianza su N campioni di 1.0.x: con una coppia per cella (Bayer) e' esattamente quella
         N = P * Bc * Bc
-        dvars.append(blk(D).var(2, ddof=1).mean(1) * ((N - 1) / N) / 2); ms.append(blk(L).mean((1, 2)))
+        keep = blk(C).sum(axis=(1, 2)) == 0                   # blocchi senza pixel saturi
+        excluded += int((~keep).sum())
+        if keep.any():
+            v = blk(D).var(2, ddof=1).mean(1) * ((N - 1) / N) / 2
+            m = blk(L).mean((1, 2))
+            dvars.append(v[keep]); ms.append(m[keep])
     if not dvars:
-        raise ValueError("immagine troppo piccola per stimare il rumore")
+        raise ValueError("troppo pochi blocchi uniformi per stimare il rumore (tutti saturi?)")
     dvar, m = np.concatenate(dvars), np.concatenate(ms)
     gain, read, diag = _fit_levels(dvar, m, P * (Bc * Bc - 1) + 1)
-    diag.update(stimatore="coppie_stesso_colore", coppie_per_cella=P, celle_per_blocco=Bc)
+    diag.update(stimatore="coppie_stesso_colore", coppie_per_cella=P, celle_per_blocco=Bc,
+                blocchi_saturi_esclusi=excluded,
+                soglie_saturazione=[[i, j, int(clip[i, j])] for i, j in sorted(phases)])
     return gain, read, diag
 
 
@@ -689,6 +712,10 @@ def _fit_levels(dvar, m, N):
     if len(xs) < 4:
         raise ValueError("troppo pochi blocchi uniformi per stimare il rumore")
     xs, ys = np.array(xs), np.array(ys)
+    ok = np.isfinite(xs) & np.isfinite(ys) & (ys > 0)       # varianze nulle o non valide non entrano nel fit pesato
+    if int(ok.sum()) < 4:
+        raise ValueError("troppo pochi blocchi uniformi per stimare il rumore")
+    xs, ys = xs[ok], ys[ok]
     A = np.vstack([np.clip(xs, 0, None), np.ones_like(xs)]).T
     wgt = 1 / np.maximum(ys, 1e-3)
     gain, read = np.linalg.lstsq(A * wgt[:, None], ys * wgt, rcond=None)[0]
@@ -1343,36 +1370,55 @@ def archive_one(path, outdir, mode, jobs, verify=True, codec=CODECS[0], thumb=Fa
     tmp = out + ".partial"
     try:
         with tempfile.TemporaryDirectory() as td:
-            fallback = None
+            fallback, rejected = None, []
             if mode != "lossless":
                 stage(report, "noise")
                 vt, vl, vh, vw = vis
                 try:
-                    gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black)
+                    gain, read, diag = fit_noise(raw[vt:vt + vh, vl:vl + vw], pattern, desc, black, white)
                 except ValueError as e:
-                    fallback = f"stima del rumore non riuscita ({e})"
-                if fallback is None:
+                    fallback = {"requested_mode": mode, "reason": f"stima del rumore non riuscita ({e})"}
+                else:
                     seed = dither_seed_from_sha256(orig_sha) if dither else None
-                    payload, params = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read, MODES[mode],
-                                                       dither_seed=seed)
-                    final = lossy_inverse_v2(payload, vt, vl, pattern, black, white, params, W0)
-                    # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
-                    err, bands = added_error(raw[vt:vt + vh, vl:vl + vw], final[vt:vt + vh, vl:vl + vw], 0, 0,
-                                             pattern, black, gain, read)
-                    worst = worst_band(bands)
-                    if worst and worst[1] > LOSSY_LIMITS[mode]:
-                        fallback = (f"errore aggiunto {worst[1]:.3f}σ nella fascia {worst[0]} DN, oltre il limite di "
-                                    f"{LOSSY_LIMITS[mode]:.2f}σ per {mode}")
-                    else:
+                    chosen = None
+                    for cand in reversed(MODE_ORDER[:MODE_ORDER.index(mode) + 1]):
+                        payload_c, params_c = lossy_forward_v2(raw, vt, vl, pattern, black, white, gain, read,
+                                                               MODES[cand], dither_seed=seed)
+                        final_c = lossy_inverse_v2(payload_c, vt, vl, pattern, black, white, params_c, W0)
+                        # errore misurato solo sull'area visibile: margini mascherati e padding (es. Sony) non sono immagine
+                        err_c, bands_c = added_error(raw[vt:vt + vh, vl:vl + vw],
+                                                     final_c[vt:vt + vh, vl:vl + vw], 0, 0, pattern, black, gain, read)
+                        worst_c = worst_band(bands_c)
+                        if worst_c and worst_c[1] > LOSSY_LIMITS[cand]:
+                            rejected.append({"mode": cand, "reason": (
+                                f"errore aggiunto {worst_c[1]:.3f}σ nella fascia {worst_c[0]} DN, oltre il limite di "
+                                f"{LOSSY_LIMITS[cand]:.2f}σ per {cand}")})
+                            continue
+                        chosen = (cand, payload_c, params_c, final_c, err_c, bands_c)
+                        break
+                    if chosen is not None:
+                        cand, payload, params, final, err, bands = chosen
+                        manifest["mode"] = cand
                         manifest["lossy"] = dict(params, noise_fit=diag, added_error_sigma=round(err, 4),
                                                  error_by_band=bands)
                         if "dither" in params:
                             manifest["required_features"] = [DITHER_FEATURE]
-                if fallback is not None:
+                        if rejected:
+                            fallback = {"requested_mode": mode, "reason": rejected[0]["reason"], "rejected": rejected}
+                            manifest["fallback"] = fallback
+                            report("warning", message=f"{rejected[0]['reason']}: archiviato in {cand} invece di {mode}")
+                    else:
+                        fallback = {"requested_mode": mode, "reason": rejected[0]["reason"], "rejected": rejected}
+                if fallback is not None and "lossy" not in manifest:
                     # mai un archivio lossy fuori dai limiti promessi: si ripiega sul lossless e lo si dice
                     manifest["mode"] = "lossless"
-                    manifest["fallback"] = {"requested_mode": mode, "reason": fallback}
-                    report("warning", message=f"{fallback}: archiviato in lossless invece di {mode}")
+                    manifest["fallback"] = fallback
+                    if rejected:
+                        chain = "; ".join(f"{x['mode']}: {x['reason']}" for x in rejected)
+                        msg = f"{chain}: archiviato in lossless invece di {mode}"
+                    else:
+                        msg = f"{fallback['reason']}: archiviato in lossless invece di {mode}"
+                    report("warning", message=msg)
             if manifest["mode"] == "lossless":
                 payload = raw
                 final = raw
@@ -1611,11 +1657,33 @@ def restored_name(man, archive=None):
     return name
 
 
+def restore_variant(od, name, n):
+    """Nome del ripristino in conflitto: NOME_d.EXT per n=1, NOME_d2.EXT per n=2, ecc."""
+    stem, ext = os.path.splitext(name)
+    return os.path.join(od, f"{stem}_d{'' if n == 1 else n}{ext}")
+
+
 def restore_target(od, name):
-    """File di uscita del ripristino: od/name, oppure od/restored_name se name esiste gia' (per esempio l'originale,
-    ripristinando nella cartella degli originali): un file esistente non viene mai sostituito."""
+    """File di uscita del ripristino: od/name, oppure il primo libero tra NOME_d.EXT, NOME_d2.EXT, ... se name esiste
+    gia' (per esempio l'originale, ripristinando nella cartella degli originali): un file esistente non viene mai
+    sostituito."""
     out = os.path.join(od, name)
-    return os.path.join(od, "restored_" + name) if os.path.exists(out) else out
+    n = 0
+    while os.path.exists(out):
+        n += 1
+        out = restore_variant(od, name, n)
+    return out
+
+
+def existing_restore(od, name):
+    """Primo file gia' ripristinato con suffisso _d/_dN per name, o None (usato da --skip-existing)."""
+    n, found = 1, None
+    while True:
+        p = restore_variant(od, name, n)
+        if not os.path.exists(p):
+            return found
+        found = found or p
+        n += 1
 
 
 def is_original(path, man):
@@ -1765,14 +1833,18 @@ class Reporter:
 
     def __init__(self, as_json):
         self.json = as_json
+        self._lock = threading.Lock()
 
     def event(self, event, **kw):
         if self.json:
-            print(json.dumps(dict(event=event, **kw)), flush=True)
+            line = json.dumps(dict(event=event, **kw))
+            with self._lock:
+                print(line, flush=True)
 
     def text(self, msg, err=False):
         if not self.json:
-            print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+            with self._lock:
+                print(msg, file=sys.stderr if err else sys.stdout, flush=True)
 
     def fatal(self, msg):
         self.event("fatal", message=msg)
@@ -1798,9 +1870,13 @@ def _control_loop():
                 _STOP.set()
             elif line.strip() == "cancel":
                 _STOP.set(); _CANCEL.set()
-                p = _CHILD
-                if p is not None:
-                    p.kill()
+                with _CHILDREN_LOCK:
+                    procs = list(_CHILDREN)
+                for p in procs:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -1820,59 +1896,104 @@ def cmd_archive(args, rep):
     sizes = [os.path.getsize(f) for f, _, _ in plan]
     rep.event("start", cmd="archive", total=len(plan), bytes=sum(sizes), codec=args.codec, mode=args.mode)
     tot_in = tot_out = ok = fails = skipped = 0
-    for i, ((f, od, out), size) in enumerate(zip(plan, sizes)):
-        if _STOP.is_set():
-            rep.event("stopped", remaining=len(plan) - i)
-            break
-        dither = not getattr(args, "no_dither", False)
-        try:
-            action, target = archive_target(f, od, requested_settings(f, args.mode, args.codec, dither))
-        except Exception as e:
-            action, target = "error", str(e)
-        if action == "skip":                                 # stesso originale, stesse impostazioni: gia' fatto
-            skipped += 1
-            rep.event("skip", i=i, path=f, out=target, bytes=size)
-            rep.text(f"SALTATO  {f}: {target} gia' presente con le stesse impostazioni")
-            continue
-        if action == "error":
-            fails += 1
-            rep.event("error", i=i, path=f, message=target)
-            rep.text(f"ERRORE  {f}: {target}", err=True)
-            continue
-        rep.event("file", i=i, path=f, bytes=size)
-        report = rep.for_file(i)
-        if os.path.basename(target) != os.path.basename(out):
-            report("warning", message=f"{out} esiste gia' con altre impostazioni: archiviato come {target}")
-        try:
-            out, si, so, dt, err = archive_one(f, od, args.mode, args.jobs, not args.no_verify, args.codec, args.thumbs,
-                                               report, dither=dither, name=os.path.basename(target))
-        except Cancelled:
-            rep.event("cancelled", i=i, path=f)
-            rep.text("Interrotto: il file in corso non e' stato archiviato.", err=True)
-            return 3
-        except Exception as e:
-            fails += 1
-            rep.event("error", i=i, path=f, message=str(e))
-            rep.text(f"ERRORE  {f}: {e}", err=True)
-            continue
-        trashed = False
-        if args.delete_originals:                                # solo dopo che l'archivio e' verificato e definitivo
+    dither = not getattr(args, "no_dither", False)
+    # OpenZL e' single-thread per file (zli): -j significa file elaborati in parallelo.
+    # licmt e' gia' multi-thread al suo interno: -j resta il numero di thread per file.
+    workers = max(1, min(args.jobs, len(plan))) if args.codec == "openzl" else 1
+    inner_jobs = args.jobs if args.codec == "licmt" else 1
+    pending = {}                                             # future -> (i, f, out, target, size)
+    cancelled = stopped = False
+
+    def finish_ok(i, f, out, size, res):
+        nonlocal tot_in, tot_out, ok
+        out_path, si, so, dt, err = res
+        deleted = False
+        if args.delete_originals:                            # solo dopo che l'archivio e' verificato e definitivo
             try:
-                send_to_trash(f); trashed = True
+                delete_original(f); deleted = True
             except Exception as e:
-                report("warning", message=f"originale non spostato nel cestino: {e}")
+                rep.for_file(i)("warning", message=f"originale non eliminato: {e}")
         tot_in += si; tot_out += so; ok += 1
-        thumb = out + ".jpg" if args.thumbs and os.path.exists(out + ".jpg") else None
-        man = read_manifest(out)
+        thumb = out_path + ".jpg" if args.thumbs and os.path.exists(out_path + ".jpg") else None
+        man = read_manifest(out_path)
         worst = worst_band(man["lossy"]["error_by_band"]) if err is not None else None
-        rep.event("done", i=i, path=f, out=out, in_bytes=si, out_bytes=so, seconds=round(dt, 1),
+        rep.event("done", i=i, path=f, out=out_path, in_bytes=si, out_bytes=so, seconds=round(dt, 1),
                   added_error_sigma=err, worst_band=worst and {"band": worst[0], "rms_sigma": worst[1]},
-                  mode=man["mode"], fallback=man.get("fallback"), thumbnail=thumb, trashed=trashed)
+                  mode=man["mode"], fallback=man.get("fallback"), thumbnail=thumb, deleted=deleted)
         extra = f", errore aggiunto {err:.3f}σ" if err is not None else ""
         extra += f" (fascia peggiore {worst[0]} DN: {worst[1]:.3f}σ)" if worst else ""
-        extra += f", in lossless invece di {man['fallback']['requested_mode']}" if "fallback" in man else ""
-        extra += ", originale nel cestino" if trashed else ""
-        rep.text(f"OK  {f} -> {out}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}")
+        extra += f", in {man['mode']} invece di {man['fallback']['requested_mode']}" if "fallback" in man else ""
+        extra += ", originale eliminato" if deleted else ""
+        rep.text(f"OK  {f} -> {out_path}  {si/1e6:.1f} -> {so/1e6:.1f} MB ({100*so/si-100:+.1f}%), {dt:.0f} s{extra}")
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        next_i = 0
+        while True:
+            while len(pending) < workers and next_i < len(plan) and not stopped and not cancelled:
+                if _STOP.is_set():
+                    stopped = True
+                    rep.event("stopped", remaining=len(plan) - next_i)
+                    break
+                (f, od, out), size = plan[next_i], sizes[next_i]
+                i = next_i
+                next_i += 1
+                try:
+                    action, target = archive_target(f, od, requested_settings(f, args.mode, args.codec, dither))
+                except Exception as e:
+                    action, target = "error", str(e)
+                if action == "skip":                         # stesso originale, stesse impostazioni: gia' fatto
+                    skipped += 1
+                    rep.event("skip", i=i, path=f, out=target, bytes=size)
+                    rep.text(f"SALTATO  {f}: {target} gia' presente con le stesse impostazioni")
+                    continue
+                if action == "error":
+                    fails += 1
+                    rep.event("error", i=i, path=f, message=target)
+                    rep.text(f"ERRORE  {f}: {target}", err=True)
+                    continue
+                rep.event("file", i=i, path=f, bytes=size)
+                report = rep.for_file(i)
+                if os.path.basename(target) != os.path.basename(out):
+                    report("warning", message=f"{out} esiste gia' con altre impostazioni: archiviato come {target}")
+                fut = ex.submit(archive_one, f, od, args.mode, inner_jobs, not args.no_verify, args.codec, args.thumbs,
+                                report, dither=dither, name=os.path.basename(target))
+                pending[fut] = (i, f, out, target, size)
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                i, f, out, target, size = pending.pop(fut)
+                try:
+                    res = fut.result()
+                except Cancelled:
+                    cancelled = True
+                    rep.event("cancelled", i=i, path=f)
+                    rep.text("Interrotto: il file in corso non e' stato archiviato.", err=True)
+                    for pf, pj in list(pending.items()):
+                        if pf.cancel():
+                            pending.pop(pf)
+                            rep.event("cancelled", i=pj[0], path=pj[1])
+                    continue
+                except Exception as e:
+                    fails += 1
+                    rep.event("error", i=i, path=f, message=str(e))
+                    rep.text(f"ERRORE  {f}: {e}", err=True)
+                    continue
+                if not cancelled:
+                    finish_ok(i, f, out, size, res)
+            if cancelled:
+                # aspetta che i file gia' in corso finiscano di rimuovere i loro .partial
+                if pending:
+                    wait(pending)
+                    for fut in pending:
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+                    pending.clear()
+                break
+    if cancelled:
+        return 3
     if tot_in:
         rep.text(f"Totale: {tot_in/1e9:.2f} GB -> {tot_out/1e9:.2f} GB ({100*tot_out/tot_in-100:+.1f}%)")
     rep.event("summary", ok=ok, failed=fails, skipped=skipped, in_bytes=tot_in, out_bytes=tot_out)
@@ -1902,12 +2023,12 @@ def cmd_restore(args, rep):
             rep.event("stopped", remaining=len(plan) - i)
             break
         target = restore_target(od, os.path.basename(out))
-        if args.skip_existing and (target != out or os.path.exists(target)):
+        if args.skip_existing and target != out:
             # out esiste: e' un ripristino precedente, a meno che sia l'originale stesso (ripristino nella cartella
-            # degli originali), che va ripristinato come restored_NOME se questo non c'e' ancora
-            if os.path.exists(target) or not is_original(out, man):
+            # degli originali): in quel caso conta come gia' ripristinato se esiste gia' un NOME_d/NOME_dN
+            done = out if not is_original(out, man) else existing_restore(od, os.path.basename(out))
+            if done is not None:
                 skipped += 1
-                done = target if os.path.exists(target) else out
                 rep.event("skip", i=i, path=f, out=done, bytes=size)
                 rep.text(f"SALTATO  {f}: {done} gia' presente")
                 continue
@@ -1980,7 +2101,8 @@ def main():
     a.add_argument("--no-verify", action="store_true", help="salta la verifica (SCONSIGLIATO)")
     a.add_argument("--thumbs", action="store_true", help="scrive accanto a ogni archivio una miniatura NOME.rawa.jpg")
     a.add_argument("--delete-originals", action="store_true",
-                   help="sposta nel cestino ogni originale dopo che il suo archivio e' stato verificato")
+                   help="elimina definitivamente ogni originale dopo che il suo archivio e' stato verificato "
+                        "(niente Cestino: cancellazione irreversibile)")
     r = sub.add_parser("restore"); r.add_argument("inputs", nargs="+"); r.add_argument("-o", "--out", required=True)
     v = sub.add_parser("verify"); v.add_argument("inputs", nargs="+")
     i = sub.add_parser("info"); i.add_argument("archive")
@@ -1990,7 +2112,9 @@ def main():
                        "gia' predefinito, un archivio dello stesso file con le stesse impostazioni non viene rifatto")
     for p in (a, r, v):
         p.add_argument("--no-recursive", action="store_true", help="non entrare nelle sottocartelle")
-        p.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
+        p.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1,
+                       help="openzl in archive: file elaborati in parallelo; licmt: thread per file "
+                            "(predefinito: tutti i core)")
         p.add_argument("--progress", choices=["text", "json"], default="text",
                        help="json: un evento per riga su stdout e comandi stop/cancel sullo stdin (usato dalla GUI)")
     args = ap.parse_args()

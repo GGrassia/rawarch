@@ -25,7 +25,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rawarch  # noqa: E402
 
 ORG, APP = "rawarch", "rawarch-gui"
-TRASH = "Recycle Bin" if os.name == "nt" else "Trash"
 ICON = QSize(200, 134)
 CODECS = {
     "openzl": ("OpenZL", "Fast: a few seconds per photo."),
@@ -37,10 +36,11 @@ MODES = {
     "q050": ("q050", "Rounds pixel values at 0.5 σ of the sensor noise (+1.9 % noise): very small files."),
     "q100": ("q100", "Rounds pixel values at 1.0 σ of the sensor noise (RMS ≈ 0.29 σ, dithered): maximum reduction."),
 }
-# Typical archive size / original size, measured on a Sony ARW (low ISO) and a Canon CR3 (ISO 4000).
-# Real results depend a lot on camera and ISO: shown with "≈" only.
-RATIO = {("openzl", "lossless"): 0.85, ("openzl", "q025"): 0.50, ("openzl", "q050"): 0.41, ("openzl", "q100"): 0.34,
-         ("licmt", "lossless"): 0.75, ("licmt", "q025"): 0.40, ("licmt", "q050"): 0.30, ("licmt", "q100"): 0.24}
+# Typical archive size / original size: averages from docs/bench/results.json and a 405-file Nikon D90 folder
+# (openzl q025/q050/q100 sampled; licmt q100 on the whole folder). Real results depend a lot on camera, ISO and
+# content (and on q100 falling back to q050): shown with "≈" only.
+RATIO = {("openzl", "lossless"): 0.86, ("openzl", "q025"): 0.73, ("openzl", "q050"): 0.62, ("openzl", "q100"): 0.51,
+         ("licmt", "lossless"): 0.80, ("licmt", "q025"): 0.56, ("licmt", "q050"): 0.44, ("licmt", "q100"): 0.38}
 STAGES = {"read": "reading", "thumbnail": "thumbnail", "noise": "noise model", "encode": "compressing",
           "write": "writing", "verify": "verifying", "decode": "decoding"}
 # Share of a file's time already spent when a stage starts: moves the bar during long files (licmt: minutes each).
@@ -85,9 +85,15 @@ def human_time(s):
     return f"{s // 3600} h {s % 3600 // 60:02d} min"
 
 
-def est_seconds(codec, mode, n, jobs):
-    per = 7.0 if codec == "openzl" else 600.0 / max(1, min(jobs, 16))     # README, Prestazioni: ~600 s on one core
-    return n * (per + (8.0 if mode != "lossless" else 0.0))
+def est_seconds(codec, mode, n, jobs, total_bytes=0):
+    # OpenZL: ~0.75 s/MB single core at q100 with verification (measured on D90 ~10 MB and 24-50 MP RAWs),
+    # less for lossless/less quantized; -j files in parallel, effective concurrency saturates around 0.8*logical cores.
+    # licmt already uses -j threads per file (~360 s / job).
+    if codec == "openzl":
+        per_mb = {"lossless": 0.35, "q025": 0.60, "q050": 0.68, "q100": 0.75}.get(mode, 0.75)
+        eff = max(1.0, min(jobs, n, (os.cpu_count() or 1) * 0.8))
+        return (total_bytes / 1_000_000) * per_mb / eff
+    return n * 360.0 / max(1, min(jobs, 16))
 
 
 def muted(label):
@@ -118,15 +124,6 @@ def reveal(path):
         subprocess.Popen(["open", "-R", path])
     else:
         QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
-
-
-def trash_may_be_permanent(path):
-    """Windows has no Recycle Bin on USB sticks and network shares: files sent there are deleted for good."""
-    if os.name != "nt":
-        return False
-    import ctypes
-    root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
-    return ctypes.windll.kernel32.GetDriveTypeW(root) in (2, 4)         # DRIVE_REMOVABLE, DRIVE_REMOTE
 
 
 def pil_to_qimage(img):
@@ -170,7 +167,8 @@ def file_info(path):
         o, P = man["original"], man["payload"]
         rows += [("Original", f"{o['name']} · {human_bytes(o['size'])}"),
                  ("Archive", f"{human_bytes(os.path.getsize(path))} ({100 * os.path.getsize(path) / o['size'] - 100:+.1f} %)"),
-                 ("Mode", man["mode"] + (f" · added error {man['lossy']['added_error_sigma']:.3f} σ" if "lossy" in man else "")),
+                 ("Mode", man["mode"] + (f" · added error {man['lossy']['added_error_sigma']:.3f} σ" if "lossy" in man else "")
+                  + (f" · requested {man['fallback']['requested_mode']}" if "fallback" in man else "")),
                  ("Codec", f"{P.get('codec', 'licmt')} {P.get('codec_version', man['software'].get('licmt', ''))}"),
                  ("Created", man.get("created", "")), ("SHA-256", o["sha256"])]
     else:
@@ -532,6 +530,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"rawarch {rawarch.__version__}")
         self.settings = QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope, ORG, APP)
         self.job, self.state, self.files, self.suggested, self.scan_gen = None, None, [], "", 0
+        self._out_normal = ""
         self.awake = KeepAwake()
         self.tray = None
         self.pool = QThreadPool(self)
@@ -572,6 +571,7 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(lambda: self._browse(edit, title))
         row.addWidget(btn)
         layout.addLayout(row)
+        return btn
 
     def _build(self):
         left = QWidget()
@@ -595,8 +595,13 @@ class MainWindow(QMainWindow):
         self._section(L, "Output folder")
         self.out = QLineEdit(placeholderText="Where archives or restored files go")
         self.out.editingFinished.connect(self._mark_archived)
-        self._folder_row(L, self.out, "Output folder")
+        self.out_browse = self._folder_row(L, self.out, "Output folder")
         L.addWidget(muted(QLabel("Compress writes .rawa archives here, Decompress writes DNG (from RAW) or TIFF files.")))
+        self.in_place = QCheckBox("Compress in place (output = source folder)")
+        self.in_place.setToolTip("Lock the output folder to the source folder: archives go next to the originals "
+                                 "(and restore goes next to the archives). Non-RAW/TIFF files are skipped.")
+        self.in_place.toggled.connect(self._in_place_toggled)
+        L.addWidget(self.in_place)
 
         self._section(L, "Compression")
         self.codec = self._segmented(L, CODECS, self._options_changed)
@@ -621,9 +626,11 @@ class MainWindow(QMainWindow):
         L.addWidget(muted(QLabel("NAME.rawa.jpg, 1024 px, with capture date and archive reference: browse the "
                                  "archive in any photo app without restoring.")))
         self.delete = QCheckBox("Delete originals after compressing", objectName="danger")
+        self.delete.setStyleSheet("QCheckBox#danger { color: #dc2626; font-weight: 600; }")
         self.delete.toggled.connect(self._update)
         L.addWidget(self.delete)
-        L.addWidget(muted(QLabel(f"Each RAW goes to the {TRASH} only after its archive has been verified.")))
+        L.addWidget(muted(QLabel("Each RAW is permanently deleted only after its archive has been verified "
+                                 "(not moved to a Trash bin).")))
 
         self.adv_btn = QToolButton(text="Advanced", checkable=True)
         self.adv_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -632,8 +639,10 @@ class MainWindow(QMainWindow):
         L.addWidget(self.adv_btn)
         self.adv = QWidget(); A = QVBoxLayout(self.adv); A.setContentsMargins(12, 0, 0, 0)
         jrow = QHBoxLayout()
-        jrow.addWidget(QLabel("Parallel jobs (licmt)"))
+        jrow.addWidget(QLabel("Parallel jobs"))
         self.jobs = QSpinBox(minimum=1, maximum=os.cpu_count() or 1)
+        self.jobs.setToolTip("OpenZL: files compressed at the same time (one core each).\n"
+                             "licmt: threads used inside each file.")
         self.jobs.valueChanged.connect(self._options_changed)
         jrow.addWidget(self.jobs); jrow.addStretch()
         A.addLayout(jrow)
@@ -703,6 +712,7 @@ class MainWindow(QMainWindow):
     def _restore_settings(self):
         s = self.settings
         self.src.setText(s.value("source", "")); self.out.setText(s.value("output", ""))
+        self._out_normal = self.out.text()
         self.suggested = s.value("suggested", "")
         self.subfolders.setChecked(s.value("subfolders", True, bool))
         self.thumbs.setChecked(s.value("thumbs", True, bool))
@@ -718,11 +728,14 @@ class MainWindow(QMainWindow):
             b.setChecked(b.property("key") == mode)
         if s.value("geometry"):
             self.restoreGeometry(s.value("geometry"))
+        self.in_place.setChecked(s.value("in_place", False, bool))
         self._options_changed()                             # "delete originals" is never remembered
 
     def _save_settings(self):
         s = self.settings
-        for k, v in (("source", self.src.text()), ("output", self.out.text()), ("suggested", self.suggested),
+        out = self._out_normal if self.in_place.isChecked() else self.out.text()
+        for k, v in (("source", self.src.text()), ("output", out), ("suggested", self.suggested),
+                     ("in_place", self.in_place.isChecked()),
                      ("subfolders", self.subfolders.isChecked()), ("thumbs", self.thumbs.isChecked()),
                      ("skip_existing", self.skip.isChecked()), ("jobs", self.jobs.value()),
                      ("codec", self.codec_key()), ("mode", self.mode_key()), ("geometry", self.saveGeometry())):
@@ -737,7 +750,29 @@ class MainWindow(QMainWindow):
         return b.property("key") if b else "lossless"
 
     # ------------------------------------------------------------ source scan
+    def _output_path(self):
+        if self.in_place.isChecked():
+            src = self.src.text().strip()
+            return os.path.normpath(src) if src else ""
+        return self.out.text().strip()
+
+    def _sync_in_place(self):
+        if self.in_place.isChecked():
+            self.out.setText(self._output_path())
+            self._mark_archived()
+
+    def _in_place_toggled(self, on):
+        if on:
+            self._out_normal = self.out.text()
+            self._sync_in_place()
+        else:
+            self.out.setText(self._out_normal)
+            self._mark_archived()
+        self._update()
+
     def _browse(self, edit, title):
+        if edit is self.out and self.in_place.isChecked():
+            return
         d = QFileDialog.getExistingDirectory(self, title, edit.text() or os.path.expanduser("~"))
         if d:
             edit.setText(os.path.normpath(d))
@@ -757,6 +792,7 @@ class MainWindow(QMainWindow):
 
     def rescan(self):
         self.scan_gen += 1
+        self._sync_in_place()
         src = self.src.text().strip()
         if not src or not os.path.isdir(src):
             self.files = []
@@ -777,14 +813,15 @@ class MainWindow(QMainWindow):
                                 if not isinstance(files, Exception) else f"Cannot read the folder: {files}")
         src = os.path.normpath(self.src.text().strip())
         sugg = src + "-rawa" if raws else src + "-dng" if rawas else ""
-        if sugg and (not self.out.text().strip() or self.out.text().strip() == self.suggested):
+        if not self.in_place.isChecked() and sugg and (
+                not self.out.text().strip() or self.out.text().strip() == self.suggested):
             self.out.setText(sugg)
         self.suggested = sugg or self.suggested
         self._show_files()
 
     def _mark_archived(self):
         """Marks the RAW files whose archive already exists in the output folder, and refreshes the grid."""
-        out, src, tree = self.out.text().strip(), self.src.text().strip(), self.subfolders.isChecked()
+        out, src, tree = self._output_path(), self.src.text().strip(), self.subfolders.isChecked()
         for f in self.files:
             if f["kind"] == "raw":
                 od = rawarch.out_dir_for(f["path"], [src], out, tree) if out else ""
@@ -806,7 +843,8 @@ class MainWindow(QMainWindow):
         self.mode_desc.setText(MODES[mode][1])
         self.lossy_tag.setVisible(mode != "lossless")
         jobs = self.jobs.value()
-        self.ram.setText(f"≈ {1.5 + 0.135 * jobs:.1f} GB of RAM with licmt. Lower it if the computer runs out of memory.")
+        self.ram.setText(f"Peak RAM ≈ {1.5 + 0.135 * jobs:.1f} GB with licmt, ≈ {0.3 * jobs:.1f} GB with OpenZL on "
+                         f"12 MP files (more on larger sensors). Lower jobs if memory runs out.")
         self._update()
 
     def _update(self):
@@ -816,12 +854,22 @@ class MainWindow(QMainWindow):
         codec, mode = self.codec_key(), self.mode_key()
         if raws and codec:
             total = sum(f["size"] for f in raws)
-            secs = est_seconds(codec, mode, len(raws), self.jobs.value())
-            self.estimate.setText(f"{len(raws)} photo{'s' * (len(raws) != 1)}: ≈ {human_bytes(total * RATIO[codec, mode])} of archives "
-                                  f"(from {human_bytes(total)}), ≈ {human_time(secs)}.")
+            secs = est_seconds(codec, mode, len(raws), self.jobs.value(), total)
+            ratio = RATIO[codec, mode]
+            pct = round((1 - ratio) * 100)
+            self.estimate.setText(f"{len(raws)} photo{'s' * (len(raws) != 1)}: ≈ {human_bytes(total * ratio)} of archives "
+                                  f"(from {human_bytes(total)}, -{pct}%), ≈ {human_time(secs)}.")
+            conc = max(1, round(min(self.jobs.value(), len(raws), (os.cpu_count() or 1) * 0.8)))
+            self.estimate.setToolTip(f"Estimated reduction: about {pct}% smaller (archive ≈ {100 * ratio:.0f}% "
+                                     "of the originals). Actual sizes vary with camera, ISO and content; a mode "
+                                     "that falls back to a less lossy one gives larger archives."
+                                     + (f"\nTime estimate scales with total file size and {conc} OpenZL file"
+                                        f"{'s' if conc != 1 else ''} in parallel (CPU-bound)."
+                                        if codec == "openzl" else ""))
         else:
             self.estimate.setText("")
-        out = bool(self.out.text().strip())
+            self.estimate.setToolTip("")
+        out = bool(self._output_path())
         why_c = ("A job is running." if running else "No RAW or TIFF files in the source folder." if not raws else
                  "Choose an output folder." if not out else "No codec available." if not codec else "")
         why_d = ("A job is running." if running else "No .rawa archives in the source folder." if not rawas else
@@ -829,12 +877,16 @@ class MainWindow(QMainWindow):
         self.compress_btn.setEnabled(not why_c); self.compress_btn.setToolTip(why_c)
         self.decompress_btn.setEnabled(not why_d); self.decompress_btn.setToolTip(why_d)
         self.verify_btn.setEnabled(not running and bool(rawas))
-        for w in (self.src, self.out, self.subfolders, self.thumbs, self.delete, self.jobs, self.skip,
+        for w in (self.src, self.in_place, self.subfolders, self.thumbs, self.delete, self.jobs, self.skip,
                   *self.codec.buttons(), *self.mode.buttons()):
             if w in self.codec.buttons():
                 w.setEnabled(not running and not isinstance(self.tools[w.property("key")], str))
             else:
                 w.setEnabled(not running)
+        locked = self.in_place.isChecked()
+        self.out.setEnabled(not running and not locked)
+        self.out_browse.setEnabled(not running and not locked)
+        self.out.setToolTip("Locked to the source folder: Compress in place is on." if locked else "")
         self.stop_btn.setVisible(running); self.cancel_btn.setVisible(running)
 
     # ------------------------------------------------------------------- jobs
@@ -843,16 +895,13 @@ class MainWindow(QMainWindow):
 
     def confirm_delete(self, raws):
         total = sum(f["size"] for f in raws)
-        text = (f"After each archive is created and verified, its original RAW file will be moved to the {TRASH}.\n\n"
+        text = (f"After each archive is created and verified, its original RAW file will be permanently deleted.\n\n"
                 f"{len(raws)} files, {human_bytes(total)}.")
         if self.mode_key() != "lossless":
-            text += (f"\n\nMode {self.mode_key()} is LOSSY: once you empty the {TRASH}, the discarded detail "
-                     f"cannot be recovered.")
-        if trash_may_be_permanent(self.src.text()):
-            text += (f"\n\nThis drive has no {TRASH} (USB drive or network share): Windows may delete the files "
-                     f"permanently.")
+            text += (f"\n\nMode {self.mode_key()} is LOSSY: the discarded detail cannot be recovered "
+                     f"and the original is deleted permanently.")
         box = QMessageBox(QMessageBox.Icon.Warning, "Delete originals?", text, parent=self)
-        ok = box.addButton(f"Archive and move originals to the {TRASH}", QMessageBox.ButtonRole.DestructiveRole)
+        ok = box.addButton("Archive and permanently delete originals", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         box.exec()
@@ -862,14 +911,14 @@ class MainWindow(QMainWindow):
         raws = [f for f in self.files if f["kind"] == "raw"]
         if self.delete.isChecked() and not self.confirm_delete(raws):
             return
-        args = ["archive", self.src.text().strip(), "-o", self.out.text().strip(), "--codec", self.codec_key(),
+        args = ["archive", self.src.text().strip(), "-o", self._output_path(), "--codec", self.codec_key(),
                 "--mode", self.mode_key(), "-j", str(self.jobs.value())] + self._tree_args()
         args += ["--thumbs"] * self.thumbs.isChecked() + ["--skip-existing"] * self.skip.isChecked()
         args += ["--delete-originals"] * self.delete.isChecked()
         self.run(args, "archive")
 
     def decompress(self):
-        args = ["restore", self.src.text().strip(), "-o", self.out.text().strip(), "-j", str(self.jobs.value())]
+        args = ["restore", self.src.text().strip(), "-o", self._output_path(), "-j", str(self.jobs.value())]
         args += self._tree_args() + ["--skip-existing"] * self.skip.isChecked()
         self.run(args, "restore")
 
@@ -880,7 +929,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self.state = {"kind": kind, "args": args, "total": 0, "bytes": 0, "done_bytes": 0, "work_bytes": 0,
                       "in": 0, "out": 0, "ok": 0, "skipped": 0, "failed": [], "i": 0, "cur": "", "cur_bytes": 0,
-                      "stage": "", "frac": 0.0, "start": time.time(), "end": None, "fatal": None}
+                      "stage": "", "frac": 0.0, "active": {}, "start": time.time(), "end": None, "fatal": None}
         self.job = Job(self)
         self.job.event.connect(self._event)
         self.job.log.connect(self.log.appendPlainText)
@@ -909,24 +958,34 @@ class MainWindow(QMainWindow):
         s, ev = self.state, e.get("event")
         if ev == "start":
             s["total"], s["bytes"] = e["total"], max(e["bytes"], 1)
+            s["active"].clear()
         elif ev == "file":
-            s["i"], s["cur"], s["cur_bytes"], s["stage"], s["frac"] = e["i"], os.path.basename(e["path"]), e["bytes"], "", 0.0
+            s["i"] = max(s["i"], e["i"])
+            s["cur"], s["cur_bytes"], s["stage"], s["frac"] = os.path.basename(e["path"]), e["bytes"], "", 0.0
+            s["active"][e["i"]] = {"path": os.path.basename(e["path"]), "bytes": e["bytes"], "stage": "", "frac": 0.0}
         elif ev == "stage":
-            s["stage"] = STAGES.get(e["stage"], e["stage"])
-            s["frac"] = STAGE_DONE[s["kind"]].get(e["stage"], s["frac"])
+            st, fr = STAGES.get(e["stage"], e["stage"]), STAGE_DONE[s["kind"]].get(e["stage"], 0.0)
+            s["stage"], s["frac"] = st, max(s["frac"], fr)
+            ent = s["active"].get(e.get("i"))
+            if ent is not None:
+                ent["stage"] = st
+                ent["frac"] = max(ent["frac"], fr)
         elif ev == "done":
-            s["ok"] += 1; s["done_bytes"] += s["cur_bytes"]; s["work_bytes"] += s["cur_bytes"]
+            ent = s["active"].pop(e.get("i"), None)
+            size = ent["bytes"] if ent is not None else e.get("in_bytes", 0)
+            s["ok"] += 1; s["done_bytes"] += size; s["work_bytes"] += size
             if "in_bytes" in e and s["kind"] == "archive":
                 s["in"] += e["in_bytes"]; s["out"] += e["out_bytes"]
             fb = e.get("fallback")
             self.log.appendPlainText(f"OK  {e['path']}" + (f" -> {e['out']}" if "out" in e else "")
-                                     + (f"  (lossless instead of {fb['requested_mode']})" if fb else ""))
+                                     + (f"  ({e.get('mode', '')} instead of {fb['requested_mode']})" if fb else ""))
         elif ev == "skip":
             s["skipped"] += 1; s["done_bytes"] += e["bytes"]
         elif ev == "error":
+            ent = s["active"].pop(e.get("i"), None)
+            if ent is not None:
+                s["done_bytes"] += ent["bytes"]
             s["failed"].append((e.get("path", ""), e["message"]))
-            if e.get("i") == s["i"] and s["cur"]:
-                s["done_bytes"] += s["cur_bytes"]
             self.log.appendPlainText(f"ERROR  {e.get('path', '')}: {e['message']}")
         elif ev == "warning":
             self.log.appendPlainText(f"WARNING  {e['message']}")
@@ -935,18 +994,21 @@ class MainWindow(QMainWindow):
             self.log.appendPlainText(f"ERROR  {e['message']}")
         elif ev in ("stopped", "cancelled"):
             s["end"] = ev
-        if ev in ("done", "skip", "error"):
-            s["frac"] = 0.0
-        partial = s["cur_bytes"] * s["frac"]
-        self.bar.setValue(int(1000 * (s["done_bytes"] + partial) / s["bytes"]) if s["bytes"] else 0)
+        partial = sum(ent["bytes"] * ent["frac"] for ent in s["active"].values())
+        self.bar.setValue(int(1000 * min(s["done_bytes"] + partial, s["bytes"]) / s["bytes"]) if s["bytes"] else 0)
         self._status()
 
     def _status(self):
         s = self.state
         verb = {"archive": "Compressing", "restore": "Decompressing", "verify": "Verifying"}[s["kind"]]
-        parts = [f"{verb} {min(s['i'] + 1, s['total'])}/{s['total']}" if s["total"] else f"{verb}…"]
-        if s["cur"]:
-            parts.append(s["cur"] + (f" · {s['stage']}" if s["stage"] else ""))
+        done_n = s["ok"] + len(s["failed"]) + s["skipped"]
+        active = s["active"]
+        parts = [f"{verb} {min(done_n, s['total'])}/{s['total']}" if s["total"] else f"{verb}…"]
+        if len(active) == 1:
+            ent = next(iter(active.values()))
+            parts.append(ent["path"] + (f" · {ent['stage']}" if ent["stage"] else ""))
+        elif active:
+            parts.append(f"{len(active)} files in parallel")
         if s["in"]:
             parts.append(f"{100 * s['out'] / s['in'] - 100:+.0f} % so far")
         elapsed = time.time() - s["start"]
